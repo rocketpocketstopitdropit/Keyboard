@@ -174,6 +174,18 @@ class KeyEditorActivity : Activity() {
             textSize = 12f
             alpha = 0.7f
         })
+        // ---- Swaps: what gets corrected, how often, and what was learned from backspacing ----
+        controls.addView(Button(this).apply {
+            text = "Corrections and how often"
+            isAllCaps = false
+            setOnClickListener { showSwaps() }
+        })
+        controls.addView(TextView(this).apply {
+            text = "Every typo the keyboard has changed, with counts, and the ones you fixed with backspace. " +
+                    "Fix the same typo the same way ${Swaps.LEARN_AT} times and it's corrected for you after that."
+            textSize = 12f
+            alpha = 0.7f
+        })
         // ---- Look up a word: is it in the keyboard's word data, and what happens when it's typed? ----
         controls.addView(TextView(this).apply {
             text = "Look up a word"
@@ -589,6 +601,31 @@ class KeyEditorActivity : Activity() {
             .setPositiveButton("OK") { _, _ -> recreate() }
             .setOnCancelListener { recreate() }
             .show()
+    }
+
+    private fun showSwaps() {
+        val swaps = Swaps.all()
+        val rows = swaps.map { s ->
+            val parts = ArrayList<String>()
+            if (s.made > 0) parts.add("changed ${s.made}x")
+            if (s.undone > 0) parts.add("you undid ${s.undone}x")
+            if (s.fixed > 0) parts.add("you fixed ${s.fixed}x" + if (s.learned) ", learned" else "")
+            "${s.typed} \u2192 ${s.word}\n${parts.joinToString(", ")}"
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(if (swaps.isEmpty()) "No corrections yet" else "Corrections, most often first")
+            .setNegativeButton("Close", null)
+        if (rows.isNotEmpty()) {
+            dialog.setItems(rows.toTypedArray()) { _, which ->
+                val s = swaps[which]
+                confirm("Forget the counts for \"${s.typed}\" \u2192 \"${s.word}\"?" +
+                        if (s.learned) " It also stops being corrected because you taught it." else "") {
+                    Swaps.forget(s)
+                    showSwaps()
+                }
+            }
+        }
+        dialog.show()
     }
 
     /** Asks "Are you sure?" and runs [action] only on Yes. */

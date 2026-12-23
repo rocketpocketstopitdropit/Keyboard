@@ -281,7 +281,11 @@ object WordPredictor {
     private var ngrams: NgramTables? = null
 
     /** Every usable word, sorted (so a prefix is one contiguous run) and bucketed by length. */
-    private class VocabIndex(val sorted: Array<String>, val byLength: Array<List<String>>)
+    private class VocabIndex(val sorted: Array<String>, val byLength: Array<List<String>>, val own: Set<String>) {
+        /** Per first letter: how many words, and their general frequency added up. */
+        val count = DoubleArray(26)
+        val frequency = DoubleArray(26)
+    }
 
     private var index: VocabIndex? = null
     private var indexVersion = -1
@@ -294,6 +298,7 @@ object WordPredictor {
         loadAssetWords(app)
         user.inDictionary = { rank.containsKey(it) }
         user.load(app)
+        Swaps.load(app)
         applyForgetList(app)
         // Earlier versions also remembered words that aren't real words; forget those.
         user.retainWords { it == START || isKnown(it) }
@@ -481,7 +486,13 @@ object WordPredictor {
         for (w in merged) if (w.length > maxLen) maxLen = w.length
         val buckets = Array(maxLen + 1) { ArrayList<String>() }
         for (w in merged) buckets[w.length].add(w)
-        val built = VocabIndex(sorted, Array<List<String>>(maxLen + 1) { i -> buckets[i] })
+        val built = VocabIndex(sorted, Array<List<String>>(maxLen + 1) { i -> buckets[i] }, own)
+        for (w in sorted) {
+            val c = w[0] - 'a'
+            if (c !in 0..25 || w.length < 1) continue
+            built.count[c] += 1.0
+            built.frequency[c] += priorFrequency(w)
+        }
         index = built
         indexVersion = user.vocabularyVersion
         return built
@@ -491,6 +502,21 @@ object WordPredictor {
     fun wordsOfLength(length: Int): List<String> {
         val idx = vocabIndex()
         return if (length >= 0 && length < idx.byLength.size) idx.byLength[length] else emptyList()
+    }
+
+    /** Every usable word in alphabetical order. Not to be changed. */
+    fun sortedWords(): Array<String> = vocabIndex().sorted
+
+    /** Position of the first sorted word past all those starting with [prefix], which start at or before [from]. */
+    fun firstAfterPrefix(prefix: String, from: Int): Int {
+        val sorted = vocabIndex().sorted
+        var lo = from
+        var hi = sorted.size
+        while (lo < hi) {
+            val mid = (lo + hi) ushr 1
+            if (sorted[mid].startsWith(prefix) || sorted[mid] < prefix) lo = mid + 1 else hi = mid
+        }
+        return lo
     }
 
     /** Position of the first sorted word that is not before [prefix]; words with the prefix start there. */
@@ -883,6 +909,47 @@ object WordPredictor {
         return 1.0 / ((r + 1) * harmonic)
     }
 
+    /**
+     * [probability] added up over every word by its first letter, without
+     * visiting every word: each level only has a few words of its own.
+     */
+    private fun firstLetters(idx: VocabIndex, ctx: PredictionContext): DoubleArray {
+        fun usable(w: String) = (rank.containsKey(w) && !user.isBlocked(w)) || w in idx.own
+        val p = DoubleArray(26) { (1.0 - ctx.alpha) * idx.frequency[it] }
+        fun add(row: Map<String, Number>, share: Double) {
+            if (share == 0.0) return
+            for ((w, n) in row) {
+                val c = if (w.isEmpty()) -1 else w[0] - 'a'
+                if (c in 0..25 && usable(w)) p[c] += share * n.toDouble()
+            }
+        }
+        fun keep(share: Double) { for (c in 0..25) p[c] *= share }
+        if (ctx.userTotal > 0.0) add(user.counts(), ctx.alpha / ctx.userTotal)
+        if (ctx.lambda2 > 0.0) {
+            keep(1.0 - ctx.lambda2)
+            val general = ctx.lambda2 * (1.0 - ctx.beta)
+            when {
+                ctx.pairRow == null -> add(ctx.curated, general)
+                else -> {
+                    val curatedShare = if (ctx.curated.isEmpty()) 0.0 else CURATED_SHARE
+                    if (ctx.pairTotal > 0.0) add(ctx.pairRow, general * (1.0 - curatedShare) / ctx.pairTotal)
+                    add(ctx.curated, general * curatedShare)
+                }
+            }
+            if (ctx.userRow != null && ctx.userRowTotal > 0.0) add(ctx.userRow, ctx.lambda2 * ctx.beta / ctx.userRowTotal)
+        }
+        if (ctx.lambda3 > 0.0 && ctx.tripleRow != null && ctx.tripleTotal > 0.0) {
+            keep(1.0 - ctx.lambda3)
+            add(ctx.tripleRow, ctx.lambda3 / ctx.tripleTotal)
+        }
+        for (o in ctx.own) {
+            keep(1.0 - o.weight)
+            add(o.row, o.weight / o.total)
+        }
+        for (c in 0..25) p[c] += FLOOR * idx.count[c]
+        return p
+    }
+
     private fun probability(word: String, ctx: PredictionContext): Double {
         val prior = priorFrequency(word)
         val userFreq = if (ctx.userTotal > 0.0) user.unigramCount(word) / ctx.userTotal else 0.0
@@ -978,7 +1045,14 @@ object WordPredictor {
         val ctx = contextFor(previousWord)
         val mass = HashMap<Char, Double>()
         var total = 0.0
-        var i = if (p.isEmpty()) 0 else firstWithPrefix(idx, p)
+        if (p.isEmpty()) {
+            val letters = firstLetters(idx, ctx)
+            for (c in 0..25) if (idx.count[c] > 0.0) {
+                mass['a' + c] = letters[c]
+                total += letters[c]
+            }
+        }
+        var i = if (p.isEmpty()) idx.sorted.size else firstWithPrefix(idx, p)
         while (i < idx.sorted.size) {
             val w = idx.sorted[i]
             if (!w.startsWith(p)) break
@@ -1096,9 +1170,22 @@ object WordPredictor {
     }
 
     /** Housekeeping and saving; the keyboard calls this during a pause in typing. */
-    fun flush() = user.flush()
+    fun flush() {
+        user.flush()
+        Swaps.save()
+    }
+
+    /** With the keyboard closed: fades old counts, saves, and gets the word index ready for next time. */
+    fun tidyUp() {
+        user.tidyUp()
+        Swaps.save()
+        vocabIndex()
+    }
 
     /** Forget everything learned from the person's typing (added words are kept). */
-    fun clearLearned(context: Context) = user.clear(context.applicationContext)
+    fun clearLearned(context: Context) {
+        user.clear(context.applicationContext)
+        Swaps.clear()
+    }
 
 }

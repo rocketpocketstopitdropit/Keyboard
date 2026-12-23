@@ -357,15 +357,24 @@ class UserLanguageModel {
         writer.execute { try { f.delete() } catch (e: Exception) { } }
     }
 
-    /** Housekeeping and saving. Call during a pause in typing, never between keystrokes. */
+    /** Saves what's new. Call during a pause in typing, never between keystrokes. */
     fun flush() {
-        if (eventsSinceSave == 0) return
-        if (eventsSinceMaintenance >= MAINTENANCE_EVERY) {
-            eventsSinceMaintenance = 0
-            decayAndPrune()
-        }
-        save()
+        if (eventsSinceSave > 0) save()
     }
+
+    /** Housekeeping and saving, for when the keyboard is closed. */
+    fun tidyUp() {
+        if (eventsSinceMaintenance >= MAINTENANCE_EVERY) {
+            // Closed rarely enough to be several rounds behind: catch up.
+            repeat(minOf(eventsSinceMaintenance / MAINTENANCE_EVERY, 5)) { decayAndPrune() }
+            eventsSinceMaintenance = 0
+            save()
+        }
+        flush()
+    }
+
+    /** How often each word has been used. Not a copy: don't keep or change it. */
+    fun counts(): Map<String, Float> = unigrams
 
     /** Fade old counts a little, drop what has faded away, and enforce the caps. */
     private fun decayAndPrune() {

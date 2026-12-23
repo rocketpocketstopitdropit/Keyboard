@@ -136,7 +136,7 @@ class MyKeyboardIME : InputMethodService() {
 
     private fun scheduleFlush() {
         uiHandler.removeCallbacks(flushRunnable)
-        uiHandler.postDelayed(flushRunnable, 4000L)
+        uiHandler.postDelayed(flushRunnable, SAVE_DELAY_MS)
     }
 
     // How strongly the model's guess about the next letter widens that key (0-100).
@@ -149,13 +149,15 @@ class MyKeyboardIME : InputMethodService() {
     // The autocorrect answer for the word being typed, so pressing space doesn't redo the search.
     private var corrTyped: String? = null
     private var corrPrev = ""
+    private var corrSwaps = -1
     private var corrResult: String? = null
 
     private fun correctionFor(typed: String): String? {
-        if (corrTyped == typed && corrPrev == previousWord) return corrResult
+        if (corrTyped == typed && corrPrev == previousWord && corrSwaps == Swaps.version) return corrResult
         val result = Autocorrector.correctionFor(typed, previousWord)
         corrTyped = typed
         corrPrev = previousWord
+        corrSwaps = Swaps.version
         corrResult = result
         return result
     }
@@ -1006,8 +1008,8 @@ class MyKeyboardIME : InputMethodService() {
         val needsSpace = !startsWithMark && (state?.prevChar?.let { !it.isWhitespace() } ?: false)
         // Dictation shows which words this person puts together, with no finger slips in it.
         if (learningAllowed) {
-            WordPredictor.learnText(state?.context ?: "", text)
-            scheduleFlush()
+            // It counts once the message is finished, if it's still there: deleted dictation teaches nothing.
+            spoken.add((state?.context ?: "") to text)
         }
         if (startsWithMark && state?.prevChar == ' ') ic.deleteSurroundingText(1, 0)
         ic.commitText((if (needsSpace) " " else "") + text + (if (text.endsWith("\n")) "" else " "), 1)
@@ -1478,8 +1480,38 @@ class MyKeyboardIME : InputMethodService() {
         if (learningAllowed && letter != null) TouchLog.note("backspaced $letter, keys back to normal size")
     }
 
+    /** What the word looked like each time backspace was reached for: one of these may be a finished typo. */
+    private val beforeBackspace = ArrayList<String>()
+
+    private fun noteBackspace() {
+        erased = true
+        val word = currentWord.toString()
+        if (word.isEmpty() || plainKeys) return
+        if (beforeBackspace.size == 8) beforeBackspace.removeAt(0)
+        beforeBackspace.add(word)
+    }
+
+    /**
+     * [word] was just finished. If a complete misspelling of it was backspaced
+     * on the way, that's a typo and its fix. Only real words count as the fix,
+     * and a real word that was replaced is a change of mind, not a typo.
+     */
+    private fun learnFix(word: String) {
+        val right = WordPredictor.normalize(word)
+        val typo = beforeBackspace.map { WordPredictor.normalize(it) }.lastOrNull {
+            it != right && it.length >= 2 && it.length >= right.length - 1 && !right.startsWith(it)
+        }
+        beforeBackspace.clear()
+        if (typo == null || !learningAllowed || WordPredictor.isKnown(typo) || !WordPredictor.isKnown(right)) return
+        if (!typo.all { it.isLetter() || it == '\'' } || !Autocorrector.looksLikeTypo(typo, right)) return
+        Swaps.fixed(typo, right)
+        keepAsTyped.remove(typo)
+        TouchLog.note("you fixed \"$typo\" to \"$right\"")
+    }
+
     private fun noteTypedLetter() {
         plainKeys = false
+        erased = false
         val tap = tapNow
         if (wordTaps.size != currentWord.length - 1) wordTaps.clear()
         else if (tap != null) wordTaps.add(tap)
@@ -1563,6 +1595,7 @@ class MyKeyboardIME : InputMethodService() {
         }
 
         if (config.action == KeyAction.BACKSPACE) {
+            noteBackspace()
             spaceAfterWord = false
             lastWasSpace = false
             sentenceEndPending = false
@@ -1595,7 +1628,10 @@ class MyKeyboardIME : InputMethodService() {
                     readTextState(ic)?.let { applyTextState(it) }
                     // Backing into a word the keyboard changed means the change was
                     // wrong: what was originally typed is left alone from now on.
-                    recentFixes[currentWord.toString().lowercase()]?.let { keepAsTyped.add(it) }
+                    recentFixes.remove(currentWord.toString().lowercase())?.let {
+                        keepAsTyped.add(it)
+                        if (learningAllowed) Swaps.undone(it, WordPredictor.normalize(currentWord.toString()))
+                    }
                     if (currentWord.isNotEmpty()) unlearnReopened(currentWord.toString())
                 }
             }
@@ -1684,6 +1720,7 @@ class MyKeyboardIME : InputMethodService() {
                     ic.commitText("$correction ", 1)
                     ic.endBatchEdit()
                     rememberFix(typed, correction, " ")
+                    countSwap(typed, correction)
                     autoSpaced = true
                 } else {
                     ic.commitText(" ", 1)
@@ -1848,6 +1885,12 @@ class MyKeyboardIME : InputMethodService() {
         return before.length == typed.length || !isApostrophe(before[0])
     }
 
+    private fun countSwap(typed: String, corrected: String) {
+        if (!learningAllowed) return
+        Swaps.made(WordPredictor.normalize(typed), WordPredictor.normalize(corrected))
+        scheduleFlush()
+    }
+
     /** Remember an automatic change so backspace or the ↶ suggestion can undo it. */
     private fun rememberFix(typed: String, corrected: String, tail: String) {
         pendingCorrection = typed to corrected
@@ -1875,6 +1918,7 @@ class MyKeyboardIME : InputMethodService() {
         ic.endBatchEdit()
         pendingCorrection = null
         keepAsTyped.add(WordPredictor.normalize(original))
+        if (learningAllowed) Swaps.undone(WordPredictor.normalize(original), WordPredictor.normalize(corrected))
         recentFixes.remove(corrected.lowercase())
         unlearnReopened(corrected)
         clearAutoSpace()
@@ -2004,6 +2048,7 @@ class MyKeyboardIME : InputMethodService() {
         ic.commitText(correction, 1)
         ic.endBatchEdit()
         rememberFix(typed, correction, mark)
+        countSwap(typed, correction)
         return correction
     }
 
@@ -2097,6 +2142,7 @@ class MyKeyboardIME : InputMethodService() {
             currentWord.append(state.word)
             // The last autocorrection is no longer right behind the cursor.
             pendingCorrection = null
+            beforeBackspace.clear()
             wordAfterDigit = state.afterDigit
             changed = true
         }
@@ -2127,20 +2173,30 @@ class MyKeyboardIME : InputMethodService() {
     private var draftStart: String? = null
     /** Finished sentences waiting for the keyboard to close; nothing is worked out while it's in use. */
     private val toLearn = ArrayList<String>()
+    /** Dictated text in this box (what came before it, and the text). */
+    private val spoken = ArrayList<Pair<String, String>>()
+    private val spokenToLearn = ArrayList<Pair<String, String>>()
+    /** Backspace was the last thing used, so an empty box means deleted, not sent. */
+    private var erased = false
     private val learnRunnable = Runnable { learnWaiting() }
 
     private fun learnWaiting() {
-        if (toLearn.isEmpty()) return
+        for ((before, text) in spokenToLearn) WordPredictor.learnText(before, text)
+        spokenToLearn.clear()
         for (sentence in toLearn) WordPredictor.learnFinished(sentence)
         toLearn.clear()
-        WordPredictor.flush()
+        WordPredictor.tidyUp()
     }
 
     private fun watchDraft(ic: InputConnection, state: TextState) {
         if (!learningAllowed) return
         val after = ic.getTextAfterCursor(DRAFT_CHARS, 0)?.toString() ?: ""
         if (state.prevChar == null && after.isEmpty()) {
-            // Emptied: the message was sent.
+            // Emptied: the message was sent, unless it was backspaced away.
+            if (erased) {
+                draft = ""
+                spoken.clear()
+            }
             draftDone()
             draftStart = ""
             return
@@ -2160,7 +2216,17 @@ class MyKeyboardIME : InputMethodService() {
         val before = draftStart ?: ""
         draft = ""
         draftStart = null
+        val said = ArrayList(spoken)
+        spoken.clear()
         if (!learningAllowed || text.isEmpty()) return
+        for ((context, words) in said) {
+            var previous = context
+            for (part in words.split('.', '!', '?', '\n')) {
+                val sentence = part.trim()
+                if (sentence.isNotEmpty() && text.contains(sentence) && spokenToLearn.size < 500) spokenToLearn.add(previous to sentence)
+                previous = WordPredictor.START
+            }
+        }
         for (part in text.split('.', '!', '?', '\n')) {
             val sentence = part.trim()
             // Text that was there when the box opened was already learned, or isn't this person's.
@@ -2225,6 +2291,7 @@ class MyKeyboardIME : InputMethodService() {
         val bare = word.trimEnd('\'', '\u2019')
         if (bare.isNotEmpty()) {
             learnTouches(bare)
+            learnFix(bare)
             if (learningAllowed) {
                 WordPredictor.learn(previousWord, bare, weight)
                 recentlyLearned.add(Learned(previousWord, WordPredictor.normalize(bare), weight))
@@ -2235,6 +2302,7 @@ class MyKeyboardIME : InputMethodService() {
         }
         currentWord.clear()
         wordTaps.clear()
+        beforeBackspace.clear()
         plainKeys = false
         wordAfterDigit = false
     }
@@ -2425,7 +2493,7 @@ class MyKeyboardIME : InputMethodService() {
     private fun updatePrediction() {
         refreshLetterPrior()
         uiHandler.removeCallbacks(predictionRunnable)
-        uiHandler.postDelayed(predictionRunnable, predictionDelayMs)
+        uiHandler.postDelayed(predictionRunnable, if (repeatRunnable != null) REPEAT_PREDICTION_DELAY_MS else predictionDelayMs)
     }
 
     // ---------- Auto-capitalize ----------
@@ -2486,6 +2554,8 @@ class MyKeyboardIME : InputMethodService() {
         selStart = info?.initialSelStart ?: 0
         selEnd = info?.initialSelEnd ?: 0
         if (!restarting) {
+            spoken.clear()
+            erased = false
             draft = ""
             draftStart = null
         }
@@ -2573,6 +2643,10 @@ class MyKeyboardIME : InputMethodService() {
         const val RESYNC_DELAY_MS = 300L
         /** How much of a message is looked at, each side of the cursor. */
         const val DRAFT_CHARS = 1500
+        /** Counts are saved after this long without a key (or when the keyboard closes). */
+        const val SAVE_DELAY_MS = 20_000L
+        /** While backspace is held, predicting waits until it's let go. */
+        const val REPEAT_PREDICTION_DELAY_MS = 150L
         /** How long after the keyboard closes finished messages are gone over. */
         const val LEARN_DELAY_MS = 1500L
         /** Holding the new-line key this long presses the traditional Enter (search, send, go). */

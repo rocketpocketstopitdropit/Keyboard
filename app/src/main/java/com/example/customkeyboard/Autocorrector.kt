@@ -55,11 +55,17 @@ object Autocorrector {
         "couldnt" to "couldn't", "wouldnt" to "wouldn't", "shouldnt" to "shouldn't",
         "havent" to "haven't", "hasnt" to "hasn't", "arent" to "aren't", "werent" to "weren't",
         "youre" to "you're", "theyre" to "they're", "thats" to "that's", "whats" to "what's",
-        "theres" to "there's",
+        "theres" to "there's", "heres" to "here's", "wheres" to "where's", "whos" to "who's",
+        "shes" to "she's", "hes" to "he's", "youd" to "you'd", "youll" to "you'll", "youve" to "you've",
+        "weve" to "we've", "theyll" to "they'll", "theyve" to "they've", "itll" to "it'll",
+        "hadnt" to "hadn't", "mustnt" to "mustn't", "aint" to "ain't", "yall" to "y'all",
         // "l" typed as "i": two keys apart, so the distance check alone picks "kobe".
         "iove" to "love",
         "dnt" to "don't"
     )
+
+    /** Less common words that look like a slip of a common one, but are kept as typed. */
+    private val LEAVE_ALONE = setOf("rake", "yelp", "sew", "untied", "pug", "hoe", "thong", "thongs")
 
     private val I_CONTRACTIONS = setOf("i'm", "i'll", "i've", "i'd")
 
@@ -71,13 +77,14 @@ object Autocorrector {
 
     private fun substitutionCost(typed: Char, intended: Char): Double {
         if (typed == intended) return 0.0
-        val a = POSITIONS[typed]
-        val b = POSITIONS[intended]
-        if (a != null && b != null) {
-            val dist = abs(a.first - b.first) + abs(a.second - b.second)
-            if (dist <= 1) return NEIGHBOUR_COST
-        }
-        return 1.0
+        if (typed !in 'a'..'z' || intended !in 'a'..'z') return 1.0
+        return if (NEXT_TO[(typed - 'a') * 26 + (intended - 'a')]) NEIGHBOUR_COST else 1.0
+    }
+
+    private val NEXT_TO = BooleanArray(26 * 26) { k ->
+        val a = POSITIONS['a' + k / 26]
+        val b = POSITIONS['a' + k % 26]
+        a != null && b != null && abs(a.first - b.first) + abs(a.second - b.second) <= 1
     }
 
     /**
@@ -200,18 +207,22 @@ object Autocorrector {
         // "i'm" -> "I'm" (checked before the known-word test, since "i'm" is a known word)
         if (typedWord[0] == 'i' && lower in I_CONTRACTIONS) return "I" + typedWord.substring(1)
 
+        CONTRACTIONS[lower]?.let { return it }
+
         if (WordPredictor.isKnown(lower)) {
             // Rare entries in the big word list include everyday slips ("rhe",
             // "abd", "yoy"), so a rare word still gets fixed when a far more
             // common word is one slip away.
+            if (lower in LEAVE_ALONE) return null
             val zipf = WordPredictor.rareZipfOf(lower) ?: return null
             return rareWordCorrection(lower, zipf, previousWord)
         }
 
+        // The person has fixed this one by hand before.
+        Swaps.learnedFor(lower)?.let { if (WordPredictor.isKnown(it)) return it }
+
         // Possessives and "'s" contractions ("john's") are almost never typos.
         if (lower.endsWith("'s")) return null
-
-        CONTRACTIONS[lower]?.let { return it }
 
         val best = nearWords(lower, previousWord).firstOrNull() ?: return null
         if (best == lower) return null
@@ -241,28 +252,90 @@ object Autocorrector {
         if (nearTyped == lower && nearPrev == previousWord && nearStamp == stamp) return nearResult
         val limit = limitFor(lower.length)
         val prior = WordPredictor.priorScorer(previousWord)
-        val ws = Workspace(lower.length + 4)
         // The cheapest a missing or extra letter can be is DOUBLED_COST, which bounds the length gap.
         val gap = minOf(2, (limit / DOUBLED_COST).toInt())
         val found = ArrayList<Pair<String, Double>>()
-        for (length in (lower.length - gap)..(lower.length + gap)) {
-            if (length < 1) continue
-            val farLength = abs(length - lower.length) >= 2
-            for (candidate in WordPredictor.wordsOfLength(length)) {
-                if (farLength && candidate[0] != lower[0]) continue
-                val d = typoDistance(lower, candidate, limit, ws)
-                if (d > limit) continue
-                if (d > SAME_START_ABOVE && candidate[0] != lower[0]) continue
+        forEachNear(lower, limit, lower.length + gap) { candidate, d ->
+            val off = abs(candidate.length - lower.length)
+            val sameStart = candidate[0] == lower[0]
+            if (off <= gap && (off < 2 || sameStart) && (d <= SAME_START_ABOVE || sameStart)) {
                 found.add(candidate to d - PRIOR_WEIGHT * prior(candidate))
             }
         }
-        found.sortBy { it.second }
+        // Equally close: the more common word first.
+        found.sortWith(compareBy<Pair<String, Double>> { it.second }.thenByDescending { WordPredictor.zipfOf(it.first) ?: 0.0 })
         val result = found.take(NEAR_COUNT).map { it.first }
         nearTyped = lower
         nearPrev = previousWord
         nearStamp = stamp
         nearResult = result
         return result
+    }
+
+    /**
+     * Every word within [limit] of [typed] (the same distance as
+     * [typoDistance]). Words are walked in alphabetical order so the work for
+     * a shared beginning is done once, and a beginning that's already too far
+     * off skips every word that has it.
+     */
+    private fun forEachNear(typed: String, limit: Double, maxLength: Int, found: (String, Double) -> Unit) {
+        val words = WordPredictor.sortedWords()
+        val n = typed.length
+        val rows = Array(maxLength + 1) { DoubleArray(n + 1) }
+        val least = DoubleArray(maxLength + 1)
+        for (i in 0..n) rows[0][i] = i.toDouble()
+        var last = ""
+        var done = 0
+        var at = 0
+        while (at < words.size) {
+            val word = words[at]
+            var j = 0
+            while (j < done && j < word.length && word[j] == last[j]) j++
+            var skip = 0
+            val end = minOf(word.length, maxLength)
+            while (j < end) {
+                j++
+                val c = word[j - 1]
+                val row = rows[j]
+                val up = rows[j - 1]
+                val missing = missingCost(word, j - 1)
+                row[0] = j.toDouble()
+                var min = row[0]
+                for (i in 1..n) {
+                    var best = up[i - 1] + substitutionCost(typed[i - 1], c)
+                    val extra = row[i - 1] + if (i > 1 && typed[i - 1] == typed[i - 2]) DOUBLED_COST else 1.0
+                    if (extra < best) best = extra
+                    val gone = up[i] + missing
+                    if (gone < best) best = gone
+                    if (i > 1 && j > 1 && typed[i - 1] == word[j - 2] && typed[i - 2] == c) {
+                        val swap = rows[j - 2][i - 2] + TRANSPOSE_COST
+                        if (swap < best) best = swap
+                    }
+                    row[i] = best
+                    if (best < min) min = best
+                }
+                least[j] = min
+                if (j > 1 && min > limit && least[j - 1] > limit) {
+                    skip = j
+                    break
+                }
+            }
+            last = word
+            done = j
+            if (skip > 0) {
+                at = WordPredictor.firstAfterPrefix(word.substring(0, skip), at)
+                continue
+            }
+            if (word.length <= maxLength && rows[word.length][n] <= limit) found(word, rows[word.length][n])
+            at++
+        }
+    }
+
+    /** Whether [typed] looks like a slip while typing [word], rather than a different word. */
+    fun looksLikeTypo(typed: String, word: String): Boolean {
+        if (abs(typed.length - word.length) > 2) return false
+        val limit = if (word.length <= 4) 1.3 else limitFor(word.length) + 0.4
+        return typoDistance(typed, word, limit, Workspace(maxOf(typed.length, word.length) + 4)) <= limit
     }
 
     private const val NEAR_COUNT = 4
