@@ -14,7 +14,6 @@ import android.text.SpannableString
 import android.text.Spanned
 import android.text.style.ForegroundColorSpan
 import android.view.inputmethod.InputConnection
-import kotlin.math.ln
 import android.os.SystemClock
 import android.util.SparseArray
 import android.os.VibrationEffect
@@ -31,7 +30,6 @@ import androidx.core.content.FileProvider
 import androidx.core.view.inputmethod.EditorInfoCompat
 import androidx.core.view.inputmethod.InputConnectionCompat
 import androidx.core.view.inputmethod.InputContentInfoCompat
-import java.util.concurrent.Executors
 import java.io.File
 import android.graphics.Typeface
 import android.util.TypedValue
@@ -45,18 +43,6 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.core.content.ContextCompat
 import kotlin.math.abs
-
-// How the touch model weighs where a finger landed against what the word model expects next.
-private const val TOUCH_SIGMA = 0.4
-private const val MAX_TOUCH_D2 = 1.0
-/**
- * How unlikely a next letter can count as (1 in 1000). Letters that all but
- * never come next are pushed away from this much harder than merely uncommon
- * ones; it used to stop at 1 in 50, which treated both the same.
- */
-private const val PRIOR_FLOOR = 0.001
-/** This close to the middle of a key (in key widths), the key is typed whatever the model expects. */
-private const val KEY_CORE = 0.25
 
 class MyKeyboardIME : InputMethodService() {
 
@@ -141,118 +127,19 @@ class MyKeyboardIME : InputMethodService() {
     private val predictionDelayMs = 40L
 
     // Learned counts are saved during a pause in typing, never between keystrokes.
-    private val flushRunnable = Runnable { WordPredictor.flush() }
+    private val flushRunnable = Runnable {
+        WordPredictor.flush()
+        TouchProfiles.save(this)
+    }
 
     private fun scheduleFlush() {
         uiHandler.removeCallbacks(flushRunnable)
         uiHandler.postDelayed(flushRunnable, 4000L)
     }
 
-    // ---------- Punctuating what's typed ----------
-
-    /** Whether this text box is the kind of writing that gets punctuated (messages, notes; not searches). */
-    private var punctuateAllowed = false
-    private val punctuationWorker = Executors.newSingleThreadExecutor()
-    /** Only touched on [punctuationWorker]. */
-    private var punctuationModel: PunctuationModel? = null
-    private var punctuationBroken = false
-    private val typedPunctuator = TypedPunctuator { words ->
-        if (punctuationModel == null && !punctuationBroken) {
-            try {
-                punctuationModel = PunctuationModel(assets, "voice")
-            } catch (e: Throwable) {
-                punctuationBroken = true
-            }
-        }
-        punctuationModel?.marks(words)
-    }
-    /** A sentence-ending mark put in during a pause, exactly as it sits before the cursor ("?" or ". "). It goes away if typing continues. */
-    private var endMark: String? = null
-    /** Text that had its end mark deleted by the person, so it isn't put back. */
-    private var noEndMarkFor: String? = null
-    private val endMarkRunnable = Runnable { addEndMark() }
-
-    /** After a finished word: see whether a mark belongs a few words back. */
-    private fun punctuateSoon(ic: InputConnection) {
-        if (!punctuateAllowed) return
-        val before = ic.getTextBeforeCursor(PUNCTUATE_CHARS, 0)?.toString() ?: return
-        punctuationWorker.execute {
-            val edit = typedPunctuator.afterWord(before) ?: return@execute
-            uiHandler.post { applyPunctuation(before, edit) }
-        }
-    }
-
-    private fun applyPunctuation(before: String, edit: TypedPunctuator.Edit) {
-        val ic = currentInputConnection ?: return
-        if (!punctuateAllowed || selStart != selEnd || endMark != null) return
-        val old = before.substring(edit.at)
-        val now = ic.getTextBeforeCursor(PUNCTUATE_CHARS, 0)?.toString() ?: return
-        // More may have been typed meanwhile, but everything from the mark on has to still be there.
-        val check = before.takeLast(maxOf(CHECK_CHARS, old.length))
-        val from = now.lastIndexOf(check)
-        if (from < 0) return
-        val typedSince = now.substring(from + check.length)
-        if (typedSince.length > 20) return
-        val fresh = edit.applyTo(before).substring(edit.at) + typedSince
-        ic.beginBatchEdit()
-        ic.deleteSurroundingText(old.length + typedSince.length, 0)
-        ic.commitText(fresh, 1)
-        ic.endBatchEdit()
-    }
-
-    /** Typing has stopped: finish the sentence, in case it's about to be sent. */
-    private fun scheduleEndMark() {
-        uiHandler.removeCallbacks(endMarkRunnable)
-        if (punctuateAllowed) uiHandler.postDelayed(endMarkRunnable, END_MARK_DELAY_MS)
-    }
-
-    private fun addEndMark() {
-        val ic = currentInputConnection ?: return
-        if (!punctuateAllowed || endMark != null || listening || gifMode || wordMode || selStart != selEnd) return
-        // In the middle of a word that isn't one yet: the person is still typing it.
-        if (currentWord.isNotEmpty() && !WordPredictor.isKnown(currentWord.toString())) return
-        if (!ic.getTextAfterCursor(1, 0).isNullOrEmpty()) return
-        val before = ic.getTextBeforeCursor(PUNCTUATE_CHARS, 0)?.toString() ?: return
-        if (before == noEndMarkFor) return
-        val keyTime = lastKeyTime
-        punctuationWorker.execute {
-            val mark = typedPunctuator.atEnd(before) ?: return@execute
-            uiHandler.post {
-                val conn = currentInputConnection
-                if (conn == null || endMark != null || lastKeyTime != keyTime ||
-                    conn.getTextBeforeCursor(PUNCTUATE_CHARS, 0)?.toString() != before
-                ) return@post
-                val spaced = before.endsWith(" ")
-                conn.beginBatchEdit()
-                if (spaced) conn.deleteSurroundingText(1, 0)
-                conn.commitText(if (spaced) "$mark " else "$mark", 1)
-                conn.endBatchEdit()
-                endMark = if (spaced) "$mark " else "$mark"
-            }
-        }
-    }
-
-    /**
-     * Typing goes on after a pause: put the text back exactly as it was before
-     * the end mark. Returns true if there was one to take out.
-     */
-    private fun takeBackEndMark(): Boolean {
-        uiHandler.removeCallbacks(endMarkRunnable)
-        val mark = endMark ?: return false
-        endMark = null
-        val ic = currentInputConnection ?: return false
-        if (selStart != selEnd || ic.getTextBeforeCursor(mark.length, 0)?.toString() != mark) return false
-        ic.beginBatchEdit()
-        ic.deleteSurroundingText(mark.length, 0)
-        if (mark.endsWith(" ")) ic.commitText(" ", 1)
-        ic.endBatchEdit()
-        return true
-    }
-
     // How strongly the model's guess about the next letter widens that key (0-100).
     private var predictionStrength = 50
     private var letterPrior: Map<Char, Double> = emptyMap()
-    private var letterPriorMax = 0.0
 
     // The word that a flick up on the space bar accepts (the centre suggestion).
     private var acceptWord: String? = null
@@ -311,7 +198,6 @@ class MyKeyboardIME : InputMethodService() {
         super.onDestroy()
         clipboardManager.removePrimaryClipChangedListener(clipListener)
         voiceTyper?.destroy()
-        punctuationWorker.shutdown()
     }
 
     override fun onCreateInputView(): View {
@@ -335,7 +221,8 @@ class MyKeyboardIME : InputMethodService() {
             onFlick = { _, alt -> commitDirect(alt) },
             onAccessory = { action -> handleAccessory(action) },
             onSuggestion = { word -> onSuggestionTapped(word) },
-            onStripFlickUp = { if (!wordMode) enterWordMode() }
+            onStripFlickUp = { if (!wordMode) enterWordMode() },
+            onStripTouch = { view, event -> onStripTouch(view, event) }
         )
         built.root.setOnTouchListener { _, event -> handleTouch(event) }
         built.root.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> keyRects = null }
@@ -1100,7 +987,6 @@ class MyKeyboardIME : InputMethodService() {
 
     /** Spoken words go in with a space before them when needed, capitalized only at a sentence start. */
     private fun commitSpokenText(spoken: String) {
-        takeBackEndMark()
         val ic = currentInputConnection ?: return
         val state = readTextState(ic)
         var text = SpokenPunctuation.apply(spoken.trim())
@@ -1228,24 +1114,27 @@ class MyKeyboardIME : InputMethodService() {
         return held
     }
 
-    private fun pointerDown(id: Int, x: Float, y: Float) {
-        // In fast typing the next finger lands before the last one lifts, so that
-        // last letter isn't typed yet. Judge this touch as if it were: after "a",
-        // N should win over B because of "and", not because of how words start.
+    /**
+     * What the next letter is likely to be, and how many letters the word has so far.
+     * In fast typing the next finger lands before the last one lifts, so that
+     * last letter isn't typed yet. Judge this touch as if it were: after "a",
+     * N should win over B because of "and", not because of how words start.
+     */
+    private fun priorForTouch(): Pair<Map<Char, Double>, Int> {
         val held = heldLetterTouches()
-        val target = if (held.isEmpty()) {
-            resolveKeyAt(x.toInt(), y.toInt(), letterPrior, letterPriorMax)
-        } else {
-            val pending = StringBuilder(currentWord)
-            var wordEnded = false
-            for (t in held) {
-                val c = letterOf(t.key!!.config)
-                if (c == null) wordEnded = true else pending.append(c)
-            }
-            val prior = if (wordEnded || !priorActive()) emptyMap()
-            else WordPredictor.letterDistribution(previousWord, pending.toString())
-            resolveKeyAt(x.toInt(), y.toInt(), prior, prior.values.maxOrNull() ?: 0.0)
+        if (held.isEmpty()) return letterPrior to currentWord.length
+        val pending = StringBuilder(currentWord)
+        for (t in held) {
+            val c = letterOf(t.key!!.config) ?: return emptyMap<Char, Double>() to 0
+            pending.append(c)
         }
+        if (!priorActive()) return emptyMap<Char, Double>() to 0
+        return WordPredictor.letterDistribution(previousWord, pending.toString()) to pending.length
+    }
+
+    private fun pointerDown(id: Int, x: Float, y: Float) {
+        val (prior, typed) = priorForTouch()
+        val target = resolveKeyAt(x.toInt(), y.toInt(), prior, typed)
         val state = TouchState(target, x, y, ++touchSeq)
         touches.put(id, state)
         if (target == null) return
@@ -1348,7 +1237,9 @@ class MyKeyboardIME : InputMethodService() {
             for (t in heldLetterTouches()) {
                 if (t.seq >= state.seq) break
                 t.consumed = true
+                tapNow = Tap(t.downX, t.downY)
                 t.key?.resolveGesture(t.lastX - t.downX, t.lastY - t.downY)
+                tapNow = null
             }
         }
         when {
@@ -1358,7 +1249,11 @@ class MyKeyboardIME : InputMethodService() {
                 key.setPressedVisual(false)
                 refreshAutoCap()
             }
-            else -> key.resolveGesture(x - state.downX, y - state.downY)
+            else -> {
+                tapNow = Tap(state.downX, state.downY)
+                key.resolveGesture(x - state.downX, y - state.downY)
+                tapNow = null
+            }
         }
     }
 
@@ -1425,7 +1320,6 @@ class MyKeyboardIME : InputMethodService() {
 
     /** Type a space on the far side of the cursor, leaving the cursor where it is. */
     private fun insertSpaceAhead() {
-        takeBackEndMark()
         val ic = currentInputConnection ?: return
         // A new cursor position of 0 means "at the start of what was just typed".
         ic.commitText(" ", 0)
@@ -1492,10 +1386,19 @@ class MyKeyboardIME : InputMethodService() {
         }
         keyRects = rects
         letterRects = letters
+        touchKeys = letters.map {
+            TouchModel.Key(
+                it.letter, it.rect.exactCenterX(), it.rect.exactCenterY(),
+                it.rect.width().coerceAtLeast(1).toFloat(), it.rect.height().coerceAtLeast(1).toFloat()
+            )
+        }
+        // The hand sits differently on each layout and screen, so each has its own habits.
+        val layout = (if (KeyboardPrefs.getSplitLayout(this)) "split" else "original") + "_" + root.width
+        touchProfile = TouchProfiles.get(this, layout)
         return rects
     }
 
-    private fun resolveKeyAt(x: Int, y: Int, prior: Map<Char, Double>, priorMax: Double): KeyView? {
+    private fun resolveKeyAt(x: Int, y: Int, prior: Map<Char, Double>, typed: Int): KeyView? {
         val root = builtRoot ?: return null
         // Key positions only change when the layout does, so measure them once per layout.
         val rects = keyRects ?: buildKeyRects(root)
@@ -1508,52 +1411,99 @@ class MyKeyboardIME : InputMethodService() {
         }
         // Space, shift, backspace and the rest are exactly where they are drawn.
         if (hit != null && letterOf(hit.config) == null) return hit
-        return chooseLetterKey(x, y, hit, prior, priorMax)
+        return chooseLetterKey(x, y, hit, prior, typed)
     }
 
     /**
-     * Picks a letter key from where the finger landed AND which letter the word
-     * model expects next, going by the words so far and the person's own
-     * habits. The centre of any key always types that key. Away from it, a
-     * likely letter pulls the touch in and one that hardly ever comes next
-     * loses out; the strength setting says how much.
+     * Picks a letter key from where the finger landed, where this person's
+     * finger usually lands, and which letters can come next (see [TouchModel]).
      */
-    private fun chooseLetterKey(
-        x: Int, y: Int, hit: KeyView?, letterPrior: Map<Char, Double>, letterPriorMax: Double
-    ): KeyView? {
-        val strength = predictionStrength
-        if (hit != null && (strength <= 0 || letterPriorMax <= 0.0)) return hit
-        // A touch near the middle of a key is deliberate, however odd the letter (names, slang).
-        if (hit != null) {
-            val own = letterRects.firstOrNull { it.key === hit }
-            if (own != null && own.rect.width() > 0 && own.rect.height() > 0) {
-                val dx = (x - own.rect.exactCenterX()) / own.rect.width()
-                val dy = (y - own.rect.exactCenterY()) / own.rect.height()
-                if (dx * dx + dy * dy < KEY_CORE * KEY_CORE) return hit
+    private fun chooseLetterKey(x: Int, y: Int, hit: KeyView?, prior: Map<Char, Double>, typed: Int): KeyView? {
+        val undone = rejectedLetter?.takeIf { typed == currentWord.length && currentWord.contentEquals(rejectedAt) }
+        val i = TouchModel.choose(touchKeys, x.toFloat(), y.toFloat(), prior, typed, predictionStrength, touchProfile, undone)
+        return if (i >= 0) letterRects[i].key else hit
+    }
+
+    // ---------- Learning where this person's fingers land ----------
+
+    /** [letterRects] as [TouchModel] wants them, in the same order. */
+    private var touchKeys: List<TouchModel.Key> = emptyList()
+    private var touchProfile: TouchProfile? = null
+    private class Tap(val x: Float, val y: Float)
+    /** Where each letter of [currentWord] was touched. Only trusted when there is one for every letter. */
+    private val wordTaps = ArrayList<Tap>()
+    /** The touch behind the key being handled right now. */
+    private var tapNow: Tap? = null
+
+    /** The letter that was just backspaced, and the word as it stood without it. */
+    private var rejectedLetter: Char? = null
+    private val rejectedAt = StringBuilder()
+    /** Whether the last key was backspace; deleting several letters doesn't say which one was wrong. */
+    private var deleting = false
+
+    private fun noteDeletedLetter(letter: Char?) {
+        rejectedLetter = if (deleting || letter == null || !letter.isLetter()) null else letter.lowercaseChar()
+        rejectedAt.setLength(0)
+        rejectedAt.append(currentWord)
+        deleting = true
+    }
+
+    private fun noteTypedLetter() {
+        rejectedLetter = null
+        deleting = false
+        val tap = tapNow
+        if (wordTaps.size != currentWord.length - 1) wordTaps.clear()
+        else if (tap != null) wordTaps.add(tap)
+    }
+
+    /** The word is settled (after any autocorrection), so it says which key each touch was meant for. */
+    private fun learnTouches(word: String) {
+        val profile = touchProfile
+        if (profile != null && learningAllowed && wordTaps.size == word.length && WordPredictor.isKnown(word)) {
+            for ((i, tap) in wordTaps.withIndex()) {
+                val letter = word[i].lowercaseChar()
+                val key = touchKeys.firstOrNull { it.letter == letter } ?: continue
+                profile.learn(letter, (tap.x - key.cx) / key.w, (tap.y - key.cy) / key.h)
             }
         }
-        val weight = 0.7 * strength / 100.0
-        var bestKey: KeyView? = null
-        var bestScore = -Double.MAX_VALUE
-        for (lr in letterRects) {
-            val w = lr.rect.width()
-            val h = lr.rect.height()
-            if (w <= 0 || h <= 0) continue
-            val dx = (x - lr.rect.exactCenterX()) / w
-            val dy = (y - lr.rect.exactCenterY()) / h
-            val d2 = (dx * dx + dy * dy).toDouble()
-            if (d2 > MAX_TOUCH_D2) continue
-            var score = -d2 / (2.0 * TOUCH_SIGMA * TOUCH_SIGMA)
-            if (weight > 0.0 && letterPriorMax > 0.0) {
-                val p = letterPrior[lr.letter] ?: 0.0
-                score += weight * ln(maxOf(p, PRIOR_FLOOR) / letterPriorMax)
-            }
-            if (score > bestScore) {
-                bestScore = score
-                bestKey = lr.key
-            }
+        wordTaps.clear()
+    }
+
+    /** Touches that began on the suggestions but belong to the keys under them. */
+    private val stripTouches = HashSet<Int>()
+
+    /**
+     * The top row sits right under the suggestions, so a finger reaching for E
+     * can come down on them instead. In the middle of a word, the lowest part
+     * of the suggestions counts as the key below when that letter fits.
+     */
+    private fun onStripTouch(view: View, e: MotionEvent): Boolean {
+        val root = builtRoot ?: return false
+        val id = e.getPointerId(e.actionIndex)
+        val at = IntArray(2)
+        root.getLocationOnScreen(at)
+        val x = e.rawX - at[0]
+        val y = e.rawY - at[1]
+        if (e.actionMasked == MotionEvent.ACTION_DOWN) {
+            stripTouches.remove(id)
+            if (gifMode || wordMode || page != KeyboardPage.LETTERS || e.y < view.height * 0.7f) return false
+            if (currentWord.isEmpty() && heldLetterTouches().isEmpty()) return false
+            if (keyRects == null) buildKeyRects(root)
+            val (prior, typed) = priorForTouch()
+            val key = chooseLetterKey(x.toInt(), y.toInt(), null, prior, typed) ?: return false
+            val letter = letterOf(key.config) ?: return false
+            if ((prior[letter] ?: 0.0) < 0.2) return false
+            stripTouches.add(id)
+            pointerDown(id, x, y)
+            return true
         }
-        return bestKey ?: hit
+        if (id !in stripTouches) return false
+        when (e.actionMasked) {
+            MotionEvent.ACTION_MOVE -> pointerMove(id, x, y)
+            MotionEvent.ACTION_UP -> { stripTouches.remove(id); pointerUp(id, x, y) }
+            MotionEvent.ACTION_CANCEL -> { stripTouches.remove(id); cancelAllTouches() }
+        }
+        return true
     }
 
     // ---------- Key actions ----------
@@ -1571,29 +1521,6 @@ class MyKeyboardIME : InputMethodService() {
         if (wordMode && handleWordKey(config)) return
         val ic = currentInputConnection ?: return
         lastKeyTime = SystemClock.uptimeMillis()
-        when (config.action) {
-            // A new line keeps the mark; it really was the end.
-            KeyAction.ENTER -> { endMark = null; uiHandler.removeCallbacks(endMarkRunnable) }
-            KeyAction.BACKSPACE -> if (takeBackEndMark()) {
-                // That was the backspace: it only takes the mark out, and it stays out.
-                noEndMarkFor = ic.getTextBeforeCursor(PUNCTUATE_CHARS, 0)?.toString()
-                return
-            }
-            KeyAction.CHAR, KeyAction.SPACE -> {
-                if (config.action == KeyAction.SPACE && endMark?.endsWith(" ") == true) {
-                    // "word. " is already there: a tap on space keeps it and starts the next sentence.
-                    endMark = null
-                    clearAutoSpace()
-                    pendingCorrection = null
-                    readTextState(ic)?.let { applyTextState(it) }
-                    updatePrediction()
-                    return
-                }
-                takeBackEndMark()
-                scheduleEndMark()
-            }
-            else -> {}
-        }
 
         if (config.action == KeyAction.CHAR && config.commitOverride == null &&
             attachPunctuation(ic, outputFor(config))
@@ -1627,7 +1554,10 @@ class MyKeyboardIME : InputMethodService() {
                     currentWord.clear()
                 } else {
                     ic.deleteSurroundingText(1, 0)
-                    if (currentWord.isNotEmpty()) currentWord.deleteCharAt(currentWord.length - 1)
+                    val last = currentWord.lastOrNull()
+                    if (last != null) currentWord.deleteCharAt(currentWord.length - 1)
+                    noteDeletedLetter(last)
+                    while (wordTaps.size > currentWord.length) wordTaps.removeAt(wordTaps.size - 1)
                 }
                 // Backing into the word before (or out of one): read it back from the text,
                 // so predictions use exactly the letters between the last space and the cursor.
@@ -1728,7 +1658,6 @@ class MyKeyboardIME : InputMethodService() {
                 }
                 val hadWord = typed.isNotEmpty() || lastCharWordish
                 finishWord(correction ?: typed, if (rejected) 3f else 1f)
-                if (typed.isNotEmpty()) punctuateSoon(ic)
                 spaceAfterWord = hadWord
                 lastWasSpace = true
                 lastSpaceTime = now
@@ -1768,6 +1697,7 @@ class MyKeyboardIME : InputMethodService() {
                 if (isLetter || isInnerApostrophe) {
                     if (isLetter && currentWord.isEmpty()) wordAfterDigit = lastCharWordish && lastCharDigit
                     currentWord.append(text)
+                    noteTypedLetter()
                 } else {
                     finishWord(currentWord.toString(), 1f)
                     if (text.length == 1 && (text[0] == '.' || text[0] == '!' || text[0] == '?')) {
@@ -1953,7 +1883,6 @@ class MyKeyboardIME : InputMethodService() {
         }
         val ic = currentInputConnection ?: return
         lastKeyTime = SystemClock.uptimeMillis()
-        takeBackEndMark()
         if (attachPunctuation(ic, text)) return
         clearAutoSpace()
         pendingCorrection = null
@@ -2162,12 +2091,6 @@ class MyKeyboardIME : InputMethodService() {
             return
         }
         val ic = currentInputConnection ?: return
-        val mark = endMark
-        if (mark != null) {
-            // The end mark is only provisional, so the word before it still counts as being typed.
-            if (ic.getTextBeforeCursor(mark.length, 0)?.toString() == mark) return
-            endMark = null
-        }
         val state = readTextState(ic) ?: return
         if (applyTextState(state)) updatePrediction()
     }
@@ -2207,6 +2130,7 @@ class MyKeyboardIME : InputMethodService() {
     private fun finishWord(word: String, weight: Float) {
         val bare = word.trimEnd('\'', '\u2019')
         if (bare.isNotEmpty()) {
+            learnTouches(bare)
             if (learningAllowed) {
                 WordPredictor.learn(previousWord, bare, weight)
                 recentlyLearned.add(Learned(previousWord, WordPredictor.normalize(bare), weight))
@@ -2216,6 +2140,9 @@ class MyKeyboardIME : InputMethodService() {
             previousWord = WordPredictor.pushContext(previousWord, bare)
         }
         currentWord.clear()
+        wordTaps.clear()
+        rejectedLetter = null
+        deleting = false
         wordAfterDigit = false
     }
 
@@ -2251,9 +2178,6 @@ class MyKeyboardIME : InputMethodService() {
         val plainText = isText && !isPassword && !isStructured
         autoCapAllowed = plainText && KeyboardPrefs.getAutoCapitalize(this)
         autoPeriodAllowed = plainText && KeyboardPrefs.getDoubleSpacePeriod(this)
-        val multiLine = (type and (InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_IME_MULTI_LINE)) != 0
-        val sends = ((info?.imeOptions ?: 0) and EditorInfo.IME_MASK_ACTION) == EditorInfo.IME_ACTION_SEND
-        punctuateAllowed = plainText && !noSuggestions && (multiLine || sends) && KeyboardPrefs.getPunctuateTyping(this)
     }
 
     private fun textBeforeIsWordThenSpace(ic: InputConnection): Boolean {
@@ -2334,7 +2258,6 @@ class MyKeyboardIME : InputMethodService() {
 
     /** Replace the word being typed with a tapped suggestion, then add a space. */
     private fun onSuggestionTapped(text: String) {
-        takeBackEndMark()
         val ic = currentInputConnection ?: return
         if (text.startsWith(UNDO_MARK)) {
             val pending = pendingCorrection
@@ -2380,8 +2303,6 @@ class MyKeyboardIME : InputMethodService() {
         corrTyped = null
         acceptWord = null
         finishWord(word, 1f)
-        punctuateSoon(ic)
-        scheduleEndMark()
         autoSpaced = true
         punctAttached = false
         // A space was committed with the word, so a quick second space can still make a period.
@@ -2400,14 +2321,9 @@ class MyKeyboardIME : InputMethodService() {
     private fun refreshLetterPrior() {
         if (!priorActive()) {
             letterPrior = emptyMap()
-            letterPriorMax = 0.0
             return
         }
-        val dist = WordPredictor.letterDistribution(previousWord, currentWord.toString())
-        letterPrior = dist
-        var max = 0.0
-        for (v in dist.values) if (v > max) max = v
-        letterPriorMax = max
+        letterPrior = WordPredictor.letterDistribution(previousWord, currentWord.toString())
     }
 
     /** The touch model updates right away; the suggestion bar can wait for a pause in typing. */
@@ -2457,10 +2373,6 @@ class MyKeyboardIME : InputMethodService() {
         exitWordMode()
         currentWord.clear()
         recentlyLearned.clear()
-        endMark = null
-        noEndMarkFor = null
-        uiHandler.removeCallbacks(endMarkRunnable)
-        punctuationWorker.execute { typedPunctuator.reset() }
         pendingCorrection = null
         pendingCorrectionTail = " "
         autocorrectSuppressedWord = null
@@ -2506,9 +2418,9 @@ class MyKeyboardIME : InputMethodService() {
         uiHandler.removeCallbacks(predictionRunnable)
         uiHandler.removeCallbacks(flushRunnable)
         uiHandler.removeCallbacks(resyncRunnable)
-        uiHandler.removeCallbacks(endMarkRunnable)
         stopListening()
         WordPredictor.flush()
+        TouchProfiles.save(this)
     }
 
     private fun loadHaptics() {
@@ -2539,12 +2451,6 @@ class MyKeyboardIME : InputMethodService() {
         const val CONTEXT_CHARS = 100
         /** Quiet time after typing before the word is re-read from the text. */
         const val RESYNC_DELAY_MS = 300L
-        /** How much text before the cursor is read to punctuate it. */
-        const val PUNCTUATE_CHARS = 300
-        /** How much of it has to be unchanged when the mark goes in. */
-        const val CHECK_CHARS = 60
-        /** A pause this long finishes the sentence. */
-        const val END_MARK_DELAY_MS = 800L
         /** Holding the new-line key this long presses the traditional Enter (search, send, go). */
         const val ENTER_HOLD_MS = 600L
         /** Starts the suggestion that puts back what was typed before an autocorrection. */

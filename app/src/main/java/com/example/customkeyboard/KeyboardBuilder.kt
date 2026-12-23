@@ -201,6 +201,8 @@ object KeyboardBuilder {
         onSuggestion: (String) -> Unit = {},
         /** A flick up on the suggestion area (opens the word checker). */
         onStripFlickUp: () -> Unit = {},
+        /** Sees touches on the suggestions first; true = it was really meant for the keys below. */
+        onStripTouch: (View, MotionEvent) -> Boolean = { _, _ -> false },
         splitStyle: Boolean = KeyboardPrefs.getSplitLayout(context)
     ): BuiltKeyboard {
         val dm = context.resources.displayMetrics
@@ -267,6 +269,7 @@ object KeyboardBuilder {
             var downX = 0f
             var downY = 0f
             v.setOnTouchListener { view, e ->
+                if (onStripTouch(view, e)) return@setOnTouchListener true
                 when (e.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
                         downX = e.rawX

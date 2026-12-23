@@ -57,7 +57,9 @@ object Autocorrector {
         "youre" to "you're", "theyre" to "they're", "thats" to "that's", "whats" to "what's",
         "theres" to "there's",
         // "l" typed as "i": two keys apart, so the distance check alone picks "kobe".
-        "iove" to "love"
+        "iove" to "love",
+        "dnt" to "don't",
+        "dyt" to "don't"
     )
 
     private val I_CONTRACTIONS = setOf("i'm", "i'll", "i've", "i'd")

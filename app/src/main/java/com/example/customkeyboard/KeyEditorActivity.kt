@@ -131,16 +131,6 @@ class KeyEditorActivity : Activity() {
                 KeyboardPrefs.setDoubleSpacePeriod(this, it)
             }
         )
-        controls.addView(
-            toggleRow("Punctuate as I type", KeyboardPrefs.getPunctuateTyping(this)) {
-                KeyboardPrefs.setPunctuateTyping(this, it)
-            }
-        )
-        controls.addView(TextView(this).apply {
-            text = "Adds commas, periods and question marks by itself in messages and notes. Take one out and it stays out."
-            textSize = 12f
-            alpha = 0.7f
-        })
         val pause = { v: Int -> if (v < 3) "Off" else "${v / 10}.${v % 10} s" }
         controls.addView(
             sliderRow("Voice: pause that adds a comma", 2, 15, KeyboardPrefs.getVoiceCommaPause(this), "", pause) {
@@ -402,8 +392,9 @@ class KeyEditorActivity : Activity() {
         controls.addView(Button(this).apply {
             text = "Clear learned words"
             setOnClickListener {
-                confirm("Delete everything the keyboard has learned from your typing? This can't be undone.") {
+                confirm("Delete everything the keyboard has learned from your typing, including where your fingers land? This can't be undone.") {
                     WordPredictor.clearLearned(this@KeyEditorActivity)
+                    TouchProfiles.clear(this@KeyEditorActivity)
                     Toast.makeText(this@KeyEditorActivity, "Learned words cleared", Toast.LENGTH_SHORT).show()
                 }
             }
