@@ -148,6 +148,31 @@ class KeyEditorActivity : Activity() {
             textSize = 12f
             alpha = 0.7f
         })
+        // ---- Touch log: why each letter came out as it did ----
+        controls.addView(Button(this).apply {
+            text = "Touch log"
+            isAllCaps = false
+            setOnClickListener {
+                val log = TouchLog.text().ifEmpty { "Nothing yet. Type something, then come back." }
+                AlertDialog.Builder(this@KeyEditorActivity)
+                    .setTitle("Touch log, newest first")
+                    .setMessage(log)
+                    .setPositiveButton("Copy") { _, _ ->
+                        confirm("Copy the touch log? It shows what you've typed recently.") {
+                            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            clipboard.setPrimaryClip(ClipData.newPlainText("Touch log", log))
+                        }
+                    }
+                    .setNegativeButton("Close", null)
+                    .show()
+            }
+        })
+        controls.addView(TextView(this).apply {
+            text = "The last 400 letters: the word the keyboard thought you were typing, the key under your finger, " +
+                    "what it typed and what it expected. Cleared when the keyboard restarts; never sent anywhere."
+            textSize = 12f
+            alpha = 0.7f
+        })
         // ---- Look up a word: is it in the keyboard's word data, and what happens when it's typed? ----
         controls.addView(TextView(this).apply {
             text = "Look up a word"

@@ -91,6 +91,8 @@ class MyKeyboardIME : InputMethodService() {
     private var enterHoldRunnable: Runnable? = null
     private var learningAllowed = true
     private var autocorrectAllowed = true
+    /** Whether the word so far may help decide which key was meant. */
+    private var steeringAllowed = true
 
     private val uiHandler = Handler(Looper.getMainLooper())
     private var repeatRunnable: Runnable? = null
@@ -1122,6 +1124,17 @@ class MyKeyboardIME : InputMethodService() {
      */
     private fun priorForTouch(): Pair<Map<Char, Double>, Int> {
         val held = heldLetterTouches()
+        // With no word on record, make sure there really isn't one before judging this
+        // touch: guessing as if a new word were starting would favour the wrong keys.
+        if (currentWord.isEmpty() && priorActive()) {
+            currentInputConnection?.let { readTextState(it) }?.let {
+                if (it.word.isNotEmpty()) TouchLog.note("lost the word, found it again: ${if (learningAllowed) it.word else "..."}")
+                if (it.word.isNotEmpty() || it.context != previousWord) {
+                    applyTextState(it)
+                    refreshLetterPrior()
+                }
+            }
+        }
         if (held.isEmpty()) return letterPrior to currentWord.length
         val pending = StringBuilder(currentWord)
         for (t in held) {
@@ -1135,6 +1148,7 @@ class MyKeyboardIME : InputMethodService() {
     private fun pointerDown(id: Int, x: Float, y: Float) {
         val (prior, typed) = priorForTouch()
         val target = resolveKeyAt(x.toInt(), y.toInt(), prior, typed)
+        logTouch(x, y, target, prior)
         val state = TouchState(target, x, y, ++touchSeq)
         touches.put(id, state)
         if (target == null) return
@@ -1435,6 +1449,20 @@ class MyKeyboardIME : InputMethodService() {
     /** The touch behind the key being handled right now. */
     private var tapNow: Tap? = null
 
+    private fun logTouch(x: Float, y: Float, target: KeyView?, prior: Map<Char, Double>) {
+        if (!learningAllowed || gifMode || wordMode) return
+        val typed = target?.let { letterOf(it.config) } ?: return
+        val under = touchKeys.minByOrNull { k ->
+            val dx = (x - k.cx) / k.w
+            val dy = (y - k.cy) / k.h
+            dx * dx + dy * dy
+        } ?: return
+        val word = currentWord.toString() + heldLetterTouches().mapNotNull { t -> letterOf(t.key!!.config) }.joinToString("")
+        val across = ((x - under.cx) / under.w * 100).toInt()
+        val down = ((y - under.cy) / under.h * 100).toInt()
+        TouchLog.touch(currentInputEditorInfo?.packageName, word, under.letter, typed, prior, priorActive(), "($across%,$down%)")
+    }
+
     /** The letter that was just backspaced, and the word as it stood without it. */
     private var rejectedLetter: Char? = null
     private val rejectedAt = StringBuilder()
@@ -1446,6 +1474,7 @@ class MyKeyboardIME : InputMethodService() {
         rejectedAt.setLength(0)
         rejectedAt.append(currentWord)
         deleting = true
+        if (learningAllowed && letter != null) TouchLog.note("backspaced $letter")
     }
 
     private fun noteTypedLetter() {
@@ -1612,6 +1641,8 @@ class MyKeyboardIME : InputMethodService() {
             KeyAction.LETTERS -> {
                 page = KeyboardPage.LETTERS
                 currentWord.clear()
+                // Back from the symbols in the middle of a word ("don|t"): pick the word up again.
+                readTextState(ic)?.let { applyTextState(it) }
                 populateKeyboard()
                 return
             }
@@ -2092,6 +2123,12 @@ class MyKeyboardIME : InputMethodService() {
         }
         val ic = currentInputConnection ?: return
         val state = readTextState(ic) ?: return
+        // Some apps briefly answer "nothing there" with the cursor well into the text.
+        // Believing that would forget the word being typed.
+        if (state.prevChar == null && selEnd > 0 && currentWord.isNotEmpty()) {
+            TouchLog.note("the app gave no text; kept the word")
+            return
+        }
         if (applyTextState(state)) updatePrediction()
     }
 
@@ -2176,6 +2213,8 @@ class MyKeyboardIME : InputMethodService() {
         learningAllowed = isText && !isPassword && !optedOut && KeyboardPrefs.getLearnWords(this)
         autocorrectAllowed = isText && !isPassword && !isStructured && !noSuggestions
         val plainText = isText && !isPassword && !isStructured
+        // An app can ask for no suggestions; working out which key was meant isn't one.
+        steeringAllowed = plainText
         autoCapAllowed = plainText && KeyboardPrefs.getAutoCapitalize(this)
         autoPeriodAllowed = plainText && KeyboardPrefs.getDoubleSpacePeriod(this)
     }
@@ -2316,7 +2355,7 @@ class MyKeyboardIME : InputMethodService() {
     /** Keeps the touch model's idea of the next letter current. Cheap, so it runs on every keystroke. */
     /** Whether the word model should steer touches at all right now. */
     private fun priorActive(): Boolean =
-        predictionStrength > 0 && !gifMode && !wordMode && autocorrectAllowed && page == KeyboardPage.LETTERS
+        predictionStrength > 0 && !gifMode && !wordMode && steeringAllowed && page == KeyboardPage.LETTERS
 
     private fun refreshLetterPrior() {
         if (!priorActive()) {
@@ -2371,6 +2410,8 @@ class MyKeyboardIME : InputMethodService() {
         super.onStartInputView(info, restarting)
         exitGifMode()
         exitWordMode()
+        val wordBefore = if (restarting) currentWord.toString() else ""
+        val contextBefore = previousWord
         currentWord.clear()
         recentlyLearned.clear()
         pendingCorrection = null
@@ -2396,6 +2437,15 @@ class MyKeyboardIME : InputMethodService() {
             if (::keyboardContainer.isInitialized) populateKeyboard()
         }
         refreshAutoCap()
+        // The app reconnected in the middle of a word but isn't showing its text yet.
+        if (wordBefore.isNotEmpty() && currentWord.isEmpty() && selEnd > 0 &&
+            SystemClock.uptimeMillis() - lastKeyTime < 3000 &&
+            currentInputConnection?.getTextBeforeCursor(1, 0).isNullOrEmpty()
+        ) {
+            currentWord.append(wordBefore)
+            previousWord = contextBefore
+        }
+        if (restarting) TouchLog.note("the app reconnected mid-typing")
         refreshLetterPrior()
         updateSuggestions()
     }
