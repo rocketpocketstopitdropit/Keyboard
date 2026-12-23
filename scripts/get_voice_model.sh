@@ -22,6 +22,10 @@ fetch model.tar.bz2 "$BASE/asr-models/$MODEL.tar.bz2" f628312e9fdf8686374cb01a69
 
 cp "$CACHE/sherpa-onnx.aar" app/libs/
 cp "$CACHE/silero_vad.onnx" "$OUT/"
-tar xjf "$CACHE/model.tar.bz2" -C "$OUT" --strip-components=1 \
-  "$MODEL/encoder.int8.onnx" "$MODEL/decoder.int8.onnx" "$MODEL/joiner.int8.onnx" "$MODEL/tokens.txt"
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+tar xjf "$CACHE/model.tar.bz2" -C "$TMP"
+for f in encoder.int8.onnx decoder.int8.onnx joiner.int8.onnx tokens.txt; do
+  cp "$TMP/$MODEL/$f" "$OUT/"
+done
 ls -l "$OUT" app/libs
