@@ -19,9 +19,6 @@ import android.os.SystemClock
 import android.util.SparseArray
 import android.os.VibrationEffect
 import android.os.Vibrator
-import android.speech.RecognitionListener
-import android.speech.RecognizerIntent
-import android.speech.SpeechRecognizer
 import android.text.InputType
 import android.content.ClipDescription
 import android.graphics.Color
@@ -181,14 +178,11 @@ class MyKeyboardIME : InputMethodService() {
         if (!text.isNullOrBlank()) ClipboardHistoryStore.add(this, text)
     }
 
-    private var speechRecognizer: SpeechRecognizer? = null
+    private var voiceTyper: VoiceTyper? = null
+    /** The mic is on. It stays on, through any silence, until it's tapped again. */
     private var listening = false
-    /** Silence ran out or the mic was tapped: the current stretch of speech is the last one. */
+    /** The mic was tapped off and the last words are still being written out. */
     private var voiceFinishing = false
-    private var voiceIntent: Intent? = null
-    private val voiceSilenceRunnable = Runnable { finishListening() }
-    private val voiceRestartRunnable = Runnable { restartVoiceSegment() }
-    private val voiceGiveUpRunnable = Runnable { stopListening() }
 
     // The word being typed is re-read from the text after a pause, so moving the
     // cursor, tapping into a word or switching pages never leaves it out of step.
@@ -207,7 +201,7 @@ class MyKeyboardIME : InputMethodService() {
     override fun onDestroy() {
         super.onDestroy()
         clipboardManager.removePrimaryClipChangedListener(clipListener)
-        speechRecognizer?.destroy()
+        voiceTyper?.destroy()
     }
 
     override fun onCreateInputView(): View {
@@ -244,6 +238,8 @@ class MyKeyboardIME : InputMethodService() {
         )
         builtRoot = built.root
         micButton = built.micButton
+        // The mic stays on when the keyboard is redrawn (symbols, emoji), so the button has to say so.
+        if (voiceFinishing) micButton?.text = "\u2026" else if (listening) micButton?.text = "\u23FA"
         iconStrip = built.iconStrip
         suggestionStrip = built.suggestionStrip
         suggestionViews = built.suggestionViews
@@ -971,105 +967,25 @@ class MyKeyboardIME : InputMethodService() {
     }
 
     private fun startListening() {
-        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            Toast.makeText(this, "Speech recognition isn't available on this device.", Toast.LENGTH_SHORT).show()
-            return
-        }
-        val recognizer = SpeechRecognizer.createSpeechRecognizer(this)
-        speechRecognizer = recognizer
+        val typer = voiceTyper ?: VoiceTyper(this, object : VoiceTyper.Listener {
+            override fun onVoiceText(text: String) = commitSpokenText(text)
+            override fun onVoiceEnded(error: String?) {
+                showMicOff()
+                if (error != null) Toast.makeText(this@MyKeyboardIME, error, Toast.LENGTH_LONG).show()
+            }
+        }).also { voiceTyper = it }
         listening = true
         voiceFinishing = false
-        micButton?.text = "⏺"
-
-        voiceIntent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            // Android 13+: let the recognizer add commas, periods and question marks itself.
-            // The formatted text comes first in the results. Recognizers that can't just ignore it.
-            putExtra("android.speech.extra.ENABLE_FORMATTING", "quality")
-            // Ask the recognizer to wait out pauses too; many ignore this, so the keyboard
-            // also restarts it after each stretch of speech (see onResults).
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, VOICE_SILENCE_MS)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, VOICE_SILENCE_MS)
-        }
-        recognizer.setRecognitionListener(object : RecognitionListener {
-            override fun onResults(results: Bundle?) {
-                if (speechRecognizer !== recognizer) return
-                val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
-                if (!text.isNullOrBlank()) {
-                    commitSpokenText(text)
-                    heardSpeech()
-                }
-                // The recognizer stops at the first short pause. Keep listening until
-                // three seconds have passed since the last word.
-                if (voiceFinishing) stopListening() else restartVoiceSegment()
-            }
-            override fun onError(error: Int) {
-                if (speechRecognizer !== recognizer) return
-                val quietOnly = error == SpeechRecognizer.ERROR_NO_MATCH ||
-                        error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT ||
-                        error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY
-                if (quietOnly && !voiceFinishing) {
-                    uiHandler.removeCallbacks(voiceRestartRunnable)
-                    uiHandler.postDelayed(voiceRestartRunnable, 150L)
-                } else {
-                    stopListening()
-                }
-            }
-            override fun onReadyForSpeech(params: Bundle?) {}
-            override fun onBeginningOfSpeech() { heardSpeech() }
-            override fun onRmsChanged(rmsdB: Float) {}
-            override fun onBufferReceived(buffer: ByteArray?) {}
-            override fun onEndOfSpeech() {}
-            override fun onPartialResults(partialResults: Bundle?) {
-                val partial = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
-                if (!partial.isNullOrBlank()) heardSpeech()
-            }
-            override fun onEvent(eventType: Int, params: Bundle?) {}
-        })
-        recognizer.startListening(voiceIntent)
-        // A little longer to get the first word out.
-        uiHandler.removeCallbacks(voiceSilenceRunnable)
-        uiHandler.postDelayed(voiceSilenceRunnable, VOICE_FIRST_WORD_MS)
+        micButton?.text = "\u23FA"
+        typer.start()
     }
 
-    /** Words were just heard: the three-second countdown starts over. */
-    private fun heardSpeech() {
-        if (!listening || voiceFinishing) return
-        uiHandler.removeCallbacks(voiceSilenceRunnable)
-        uiHandler.postDelayed(voiceSilenceRunnable, VOICE_SILENCE_MS)
-    }
-
-    private fun restartVoiceSegment() {
-        val recognizer = speechRecognizer ?: return
-        val intent = voiceIntent ?: return
-        if (!listening || voiceFinishing) return
-        try {
-            recognizer.startListening(intent)
-        } catch (e: Exception) {
-            stopListening()
-        }
-    }
-
-    /** Three seconds of quiet (or the mic tapped): keep what was said, then stop. */
+    /** The mic was tapped again: write out what was said, then stop. */
     private fun finishListening() {
-        val recognizer = speechRecognizer
-        if (!listening || recognizer == null) {
-            stopListening()
-            return
-        }
+        if (voiceFinishing) return
         voiceFinishing = true
-        uiHandler.removeCallbacks(voiceSilenceRunnable)
-        uiHandler.removeCallbacks(voiceRestartRunnable)
-        try {
-            recognizer.stopListening()
-        } catch (e: Exception) {
-            stopListening()
-            return
-        }
-        // If the recognizer never answers, don't leave the mic on.
-        uiHandler.removeCallbacks(voiceGiveUpRunnable)
-        uiHandler.postDelayed(voiceGiveUpRunnable, 2000L)
+        micButton?.text = "\u2026"
+        voiceTyper?.stop()
     }
 
     /** Spoken words go in with a space before them when needed, capitalized only at a sentence start. */
@@ -1096,15 +1012,16 @@ class MyKeyboardIME : InputMethodService() {
         updatePrediction()
     }
 
+    /** The keyboard is closing, so there's nowhere left to write. */
     private fun stopListening() {
-        uiHandler.removeCallbacks(voiceSilenceRunnable)
-        uiHandler.removeCallbacks(voiceRestartRunnable)
-        uiHandler.removeCallbacks(voiceGiveUpRunnable)
-        speechRecognizer?.destroy()
-        speechRecognizer = null
+        voiceTyper?.cancel()
+        showMicOff()
+    }
+
+    private fun showMicOff() {
         listening = false
         voiceFinishing = false
-        micButton?.text = "🎤"
+        micButton?.text = "\uD83C\uDFA4"
     }
 
     // ---------- Shift ----------
@@ -2453,10 +2370,6 @@ class MyKeyboardIME : InputMethodService() {
         const val CONTEXT_CHARS = 100
         /** Quiet time after typing before the word is re-read from the text. */
         const val RESYNC_DELAY_MS = 300L
-        /** Voice typing stops this long after the last word heard. */
-        const val VOICE_SILENCE_MS = 3000L
-        /** ...or this long after tapping the mic if nothing is said at all. */
-        const val VOICE_FIRST_WORD_MS = 5000L
         /** Holding the new-line key this long presses the traditional Enter (search, send, go). */
         const val ENTER_HOLD_MS = 600L
         /** Starts the suggestion that puts back what was typed before an autocorrection. */

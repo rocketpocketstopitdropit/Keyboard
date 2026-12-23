@@ -24,6 +24,15 @@ jobs:
           fi
           ls -l app/src/main/assets
 
+      - name: Cache voice model
+        uses: actions/cache@v4
+        with:
+          path: .voice-cache
+          key: voice-${{ hashFiles('scripts/get_voice_model.sh') }}
+
+      - name: Get voice model
+        run: bash scripts/get_voice_model.sh
+
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:

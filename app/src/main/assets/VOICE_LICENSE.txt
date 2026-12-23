@@ -1,0 +1,8 @@
+Voice typing runs on the phone with:
+
+- sherpa-onnx (https://github.com/k2-fsa/sherpa-onnx), Apache License 2.0,
+  which includes ONNX Runtime (MIT License).
+- NVIDIA NeMo Parakeet TDT 110M (English), CC BY 4.0
+  (https://creativecommons.org/licenses/by/4.0/), converted to 8-bit ONNX by
+  the sherpa-onnx project.
+- Silero VAD (https://github.com/snakers4/silero-vad), MIT License.

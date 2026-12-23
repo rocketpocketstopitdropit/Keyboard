@@ -2,7 +2,8 @@ package com.example.customkeyboard
 
 /**
  * Turns spoken punctuation into marks ("see you there period" -> "see you
- * there."), for recognizers that don't punctuate on their own. "Period" is
+ * there."). The transcriber also punctuates by itself, so a mark it put around
+ * the spoken one ("see you there, period.") is replaced. "Period" is
  * left as a word after "a", "the", "this"... ("a period of time").
  */
 object SpokenPunctuation {
@@ -17,7 +18,11 @@ object SpokenPunctuation {
         "colon" to ":",
         "new paragraph" to "\n\n",
         "new line" to "\n"
-    ).map { (spoken, mark) -> Regex("(?i)(^|\\s+)($spoken)(?=\\s|$)") to mark }
+    ).map { (spoken, mark) ->
+        // A new line keeps the mark before it; any other mark replaces it.
+        val replaced = if (mark[0] == '\n') "" else "[.,;:?!]?"
+        Regex("(?i)(^|$replaced\\s+)($spoken)[.,;:?!]?(?=\\s|$)") to mark
+    }
 
     /** After these, "period", "colon" and "comma" are ordinary words. */
     private val KEEP_AS_WORD_AFTER = setOf(

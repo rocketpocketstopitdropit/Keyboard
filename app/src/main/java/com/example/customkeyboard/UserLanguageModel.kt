@@ -40,9 +40,8 @@ class UserLanguageModel {
     var dataVersion = 0
         private set
 
-    /** Set by [WordPredictor]: whether a word is in the everyday dictionary / in any built-in list. */
+    /** Set by [WordPredictor]: whether a word is in the word list. */
     var inDictionary: (String) -> Boolean = { true }
-    var inAnyList: (String) -> Boolean = { true }
 
     private var file: File? = null
 
@@ -164,6 +163,8 @@ class UserLanguageModel {
         return found.sortedByDescending { it.second }.take(count).map { it.first }
     }
 
+    private fun inListOrMarker(word: String): Boolean = word == WordPredictor.START || inDictionary(word)
+
     fun wordsUsedAtLeast(count: Float): List<String> =
         unigrams.entries.filter { it.value >= count }.map { it.key }
 
@@ -194,7 +195,7 @@ class UserLanguageModel {
             val left = c - weight
             // A word that's in no list would be forgotten for good at zero, so it keeps a trace.
             if (left > 0f) unigrams[word] = left
-            else if (inAnyList(word)) unigrams.remove(word)
+            else if (inListOrMarker(word)) unigrams.remove(word)
             else unigrams[word] = MIN_KEEP
             noteCount(word, c, left)
             unigramTotal = (unigramTotal - minOf(c, weight)).coerceAtLeast(0f)
@@ -320,7 +321,7 @@ class UserLanguageModel {
             e.setValue(e.value * DECAY)
             if (e.value < MIN_KEEP) {
                 // Names and slang that are in no list stay known, just faintly.
-                if (inAnyList(e.key)) uIt.remove() else e.setValue(MIN_KEEP)
+                if (inListOrMarker(e.key)) uIt.remove() else e.setValue(MIN_KEEP)
             }
         }
         val rowIt = bigrams.entries.iterator()
@@ -336,7 +337,7 @@ class UserLanguageModel {
         }
         if (unigrams.size > MAX_UNIGRAMS) {
             val cutoff = unigrams.values.sorted()[unigrams.size - MAX_UNIGRAMS]
-            unigrams.entries.removeAll { it.value < cutoff && inAnyList(it.key) }
+            unigrams.entries.removeAll { it.value < cutoff && inListOrMarker(it.key) }
         }
         val pairs = bigrams.values.sumOf { row -> row.size }
         if (pairs > MAX_BIGRAMS) {

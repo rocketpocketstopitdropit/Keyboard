@@ -1,4 +1,4 @@
-wordlist.txt and keep_words.txt are trimmed and spell-checked versions of a
+wordlist.txt is a trimmed and spell-checked version of a
 list made by scripts/make_wordlist.py from
 wordfreq (https://github.com/rspeer/wordfreq) by Robyn Speer.
 
