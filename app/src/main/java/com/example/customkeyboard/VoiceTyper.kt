@@ -118,6 +118,9 @@ class VoiceTyper(context: Context, private val listener: Listener) {
         try {
             val t = transcriber ?: VoiceTranscriber(app.assets, "voice").also { transcriber = it }
             t.reset()
+            // Below 0.3 s the voice detector can't tell a pause from the gaps inside words.
+            t.commaPause = KeyboardPrefs.getVoiceCommaPause(app).let { if (it < 3) 0f else it / 10f }
+            t.periodPause = KeyboardPrefs.getVoicePeriodPause(app).let { if (it < 3) 0f else it / 10f }
             while (true) {
                 val window = s.audio.take()
                 if (window === END || s.cancelled) break

@@ -131,6 +131,33 @@ class KeyEditorActivity : Activity() {
                 KeyboardPrefs.setDoubleSpacePeriod(this, it)
             }
         )
+        controls.addView(
+            toggleRow("Punctuate as I type", KeyboardPrefs.getPunctuateTyping(this)) {
+                KeyboardPrefs.setPunctuateTyping(this, it)
+            }
+        )
+        controls.addView(TextView(this).apply {
+            text = "Adds commas, periods and question marks by itself in messages and notes. Take one out and it stays out."
+            textSize = 12f
+            alpha = 0.7f
+        })
+        val pause = { v: Int -> if (v < 3) "Off" else "${v / 10}.${v % 10} s" }
+        controls.addView(
+            sliderRow("Voice: pause that adds a comma", 2, 15, KeyboardPrefs.getVoiceCommaPause(this), "", pause) {
+                KeyboardPrefs.setVoiceCommaPause(this, it)
+            }
+        )
+        controls.addView(
+            sliderRow("Voice: pause that adds a period", 2, 25, KeyboardPrefs.getVoicePeriodPause(this), "", pause) {
+                KeyboardPrefs.setVoicePeriodPause(this, it)
+            }
+        )
+        controls.addView(TextView(this).apply {
+            text = "Only used where voice typing didn't already hear a comma, period or question mark. Shorter adds more. " +
+                    "Applies the next time you tap the mic."
+            textSize = 12f
+            alpha = 0.7f
+        })
         // ---- Look up a word: is it in the keyboard's word data, and what happens when it's typed? ----
         controls.addView(TextView(this).apply {
             text = "Look up a word"
@@ -665,6 +692,7 @@ class KeyEditorActivity : Activity() {
 
     private fun sliderRow(
         label: String, min: Int, max: Int, initial: Int, unit: String,
+        show: (Int) -> String = { "$it$unit" },
         onChange: (Int) -> Unit
     ): LinearLayout {
         val row = LinearLayout(this).apply {
@@ -677,7 +705,7 @@ class KeyEditorActivity : Activity() {
             text = label
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         })
-        valueText.text = "$initial$unit"
+        valueText.text = show(initial)
         labelRow.addView(valueText)
         row.addView(labelRow)
 
@@ -687,7 +715,7 @@ class KeyEditorActivity : Activity() {
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
                     val value = progress + min
-                    valueText.text = "$value$unit"
+                    valueText.text = show(value)
                     if (fromUser) onChange(value)
                 }
                 override fun onStartTrackingTouch(sb: SeekBar?) {}

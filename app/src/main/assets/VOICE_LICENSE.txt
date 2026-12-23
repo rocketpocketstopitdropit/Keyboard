@@ -6,3 +6,5 @@ Voice typing runs on the phone with:
   (https://creativecommons.org/licenses/by/4.0/), converted to 8-bit ONNX by
   the sherpa-onnx project.
 - Silero VAD (https://github.com/snakers4/silero-vad), MIT License.
+- Edge-Punct-Casing by frankyoujian (https://github.com/frankyoujian/Edge-Punct-Casing),
+  the punctuation model for typed text.

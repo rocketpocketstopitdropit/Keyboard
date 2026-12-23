@@ -31,6 +31,7 @@ import androidx.core.content.FileProvider
 import androidx.core.view.inputmethod.EditorInfoCompat
 import androidx.core.view.inputmethod.InputConnectionCompat
 import androidx.core.view.inputmethod.InputContentInfoCompat
+import java.util.concurrent.Executors
 import java.io.File
 import android.graphics.Typeface
 import android.util.TypedValue
@@ -147,6 +148,107 @@ class MyKeyboardIME : InputMethodService() {
         uiHandler.postDelayed(flushRunnable, 4000L)
     }
 
+    // ---------- Punctuating what's typed ----------
+
+    /** Whether this text box is the kind of writing that gets punctuated (messages, notes; not searches). */
+    private var punctuateAllowed = false
+    private val punctuationWorker = Executors.newSingleThreadExecutor()
+    /** Only touched on [punctuationWorker]. */
+    private var punctuationModel: PunctuationModel? = null
+    private var punctuationBroken = false
+    private val typedPunctuator = TypedPunctuator { words ->
+        if (punctuationModel == null && !punctuationBroken) {
+            try {
+                punctuationModel = PunctuationModel(assets, "voice")
+            } catch (e: Throwable) {
+                punctuationBroken = true
+            }
+        }
+        punctuationModel?.marks(words)
+    }
+    /** A sentence-ending mark put in during a pause, exactly as it sits before the cursor ("?" or ". "). It goes away if typing continues. */
+    private var endMark: String? = null
+    /** Text that had its end mark deleted by the person, so it isn't put back. */
+    private var noEndMarkFor: String? = null
+    private val endMarkRunnable = Runnable { addEndMark() }
+
+    /** After a finished word: see whether a mark belongs a few words back. */
+    private fun punctuateSoon(ic: InputConnection) {
+        if (!punctuateAllowed) return
+        val before = ic.getTextBeforeCursor(PUNCTUATE_CHARS, 0)?.toString() ?: return
+        punctuationWorker.execute {
+            val edit = typedPunctuator.afterWord(before) ?: return@execute
+            uiHandler.post { applyPunctuation(before, edit) }
+        }
+    }
+
+    private fun applyPunctuation(before: String, edit: TypedPunctuator.Edit) {
+        val ic = currentInputConnection ?: return
+        if (!punctuateAllowed || selStart != selEnd || endMark != null) return
+        val old = before.substring(edit.at)
+        val now = ic.getTextBeforeCursor(PUNCTUATE_CHARS, 0)?.toString() ?: return
+        // More may have been typed meanwhile, but everything from the mark on has to still be there.
+        val check = before.takeLast(maxOf(CHECK_CHARS, old.length))
+        val from = now.lastIndexOf(check)
+        if (from < 0) return
+        val typedSince = now.substring(from + check.length)
+        if (typedSince.length > 20) return
+        val fresh = edit.applyTo(before).substring(edit.at) + typedSince
+        ic.beginBatchEdit()
+        ic.deleteSurroundingText(old.length + typedSince.length, 0)
+        ic.commitText(fresh, 1)
+        ic.endBatchEdit()
+    }
+
+    /** Typing has stopped: finish the sentence, in case it's about to be sent. */
+    private fun scheduleEndMark() {
+        uiHandler.removeCallbacks(endMarkRunnable)
+        if (punctuateAllowed) uiHandler.postDelayed(endMarkRunnable, END_MARK_DELAY_MS)
+    }
+
+    private fun addEndMark() {
+        val ic = currentInputConnection ?: return
+        if (!punctuateAllowed || endMark != null || listening || gifMode || wordMode || selStart != selEnd) return
+        // In the middle of a word that isn't one yet: the person is still typing it.
+        if (currentWord.isNotEmpty() && !WordPredictor.isKnown(currentWord.toString())) return
+        if (!ic.getTextAfterCursor(1, 0).isNullOrEmpty()) return
+        val before = ic.getTextBeforeCursor(PUNCTUATE_CHARS, 0)?.toString() ?: return
+        if (before == noEndMarkFor) return
+        val keyTime = lastKeyTime
+        punctuationWorker.execute {
+            val mark = typedPunctuator.atEnd(before) ?: return@execute
+            uiHandler.post {
+                val conn = currentInputConnection
+                if (conn == null || endMark != null || lastKeyTime != keyTime ||
+                    conn.getTextBeforeCursor(PUNCTUATE_CHARS, 0)?.toString() != before
+                ) return@post
+                val spaced = before.endsWith(" ")
+                conn.beginBatchEdit()
+                if (spaced) conn.deleteSurroundingText(1, 0)
+                conn.commitText(if (spaced) "$mark " else "$mark", 1)
+                conn.endBatchEdit()
+                endMark = if (spaced) "$mark " else "$mark"
+            }
+        }
+    }
+
+    /**
+     * Typing goes on after a pause: put the text back exactly as it was before
+     * the end mark. Returns true if there was one to take out.
+     */
+    private fun takeBackEndMark(): Boolean {
+        uiHandler.removeCallbacks(endMarkRunnable)
+        val mark = endMark ?: return false
+        endMark = null
+        val ic = currentInputConnection ?: return false
+        if (selStart != selEnd || ic.getTextBeforeCursor(mark.length, 0)?.toString() != mark) return false
+        ic.beginBatchEdit()
+        ic.deleteSurroundingText(mark.length, 0)
+        if (mark.endsWith(" ")) ic.commitText(" ", 1)
+        ic.endBatchEdit()
+        return true
+    }
+
     // How strongly the model's guess about the next letter widens that key (0-100).
     private var predictionStrength = 50
     private var letterPrior: Map<Char, Double> = emptyMap()
@@ -209,6 +311,7 @@ class MyKeyboardIME : InputMethodService() {
         super.onDestroy()
         clipboardManager.removePrimaryClipChangedListener(clipListener)
         voiceTyper?.destroy()
+        punctuationWorker.shutdown()
     }
 
     override fun onCreateInputView(): View {
@@ -997,6 +1100,7 @@ class MyKeyboardIME : InputMethodService() {
 
     /** Spoken words go in with a space before them when needed, capitalized only at a sentence start. */
     private fun commitSpokenText(spoken: String) {
+        takeBackEndMark()
         val ic = currentInputConnection ?: return
         val state = readTextState(ic)
         var text = SpokenPunctuation.apply(spoken.trim())
@@ -1321,6 +1425,7 @@ class MyKeyboardIME : InputMethodService() {
 
     /** Type a space on the far side of the cursor, leaving the cursor where it is. */
     private fun insertSpaceAhead() {
+        takeBackEndMark()
         val ic = currentInputConnection ?: return
         // A new cursor position of 0 means "at the start of what was just typed".
         ic.commitText(" ", 0)
@@ -1466,6 +1571,29 @@ class MyKeyboardIME : InputMethodService() {
         if (wordMode && handleWordKey(config)) return
         val ic = currentInputConnection ?: return
         lastKeyTime = SystemClock.uptimeMillis()
+        when (config.action) {
+            // A new line keeps the mark; it really was the end.
+            KeyAction.ENTER -> { endMark = null; uiHandler.removeCallbacks(endMarkRunnable) }
+            KeyAction.BACKSPACE -> if (takeBackEndMark()) {
+                // That was the backspace: it only takes the mark out, and it stays out.
+                noEndMarkFor = ic.getTextBeforeCursor(PUNCTUATE_CHARS, 0)?.toString()
+                return
+            }
+            KeyAction.CHAR, KeyAction.SPACE -> {
+                if (config.action == KeyAction.SPACE && endMark?.endsWith(" ") == true) {
+                    // "word. " is already there: a tap on space keeps it and starts the next sentence.
+                    endMark = null
+                    clearAutoSpace()
+                    pendingCorrection = null
+                    readTextState(ic)?.let { applyTextState(it) }
+                    updatePrediction()
+                    return
+                }
+                takeBackEndMark()
+                scheduleEndMark()
+            }
+            else -> {}
+        }
 
         if (config.action == KeyAction.CHAR && config.commitOverride == null &&
             attachPunctuation(ic, outputFor(config))
@@ -1600,6 +1728,7 @@ class MyKeyboardIME : InputMethodService() {
                 }
                 val hadWord = typed.isNotEmpty() || lastCharWordish
                 finishWord(correction ?: typed, if (rejected) 3f else 1f)
+                if (typed.isNotEmpty()) punctuateSoon(ic)
                 spaceAfterWord = hadWord
                 lastWasSpace = true
                 lastSpaceTime = now
@@ -1824,6 +1953,7 @@ class MyKeyboardIME : InputMethodService() {
         }
         val ic = currentInputConnection ?: return
         lastKeyTime = SystemClock.uptimeMillis()
+        takeBackEndMark()
         if (attachPunctuation(ic, text)) return
         clearAutoSpace()
         pendingCorrection = null
@@ -2032,6 +2162,12 @@ class MyKeyboardIME : InputMethodService() {
             return
         }
         val ic = currentInputConnection ?: return
+        val mark = endMark
+        if (mark != null) {
+            // The end mark is only provisional, so the word before it still counts as being typed.
+            if (ic.getTextBeforeCursor(mark.length, 0)?.toString() == mark) return
+            endMark = null
+        }
         val state = readTextState(ic) ?: return
         if (applyTextState(state)) updatePrediction()
     }
@@ -2115,6 +2251,9 @@ class MyKeyboardIME : InputMethodService() {
         val plainText = isText && !isPassword && !isStructured
         autoCapAllowed = plainText && KeyboardPrefs.getAutoCapitalize(this)
         autoPeriodAllowed = plainText && KeyboardPrefs.getDoubleSpacePeriod(this)
+        val multiLine = (type and (InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_IME_MULTI_LINE)) != 0
+        val sends = ((info?.imeOptions ?: 0) and EditorInfo.IME_MASK_ACTION) == EditorInfo.IME_ACTION_SEND
+        punctuateAllowed = plainText && !noSuggestions && (multiLine || sends) && KeyboardPrefs.getPunctuateTyping(this)
     }
 
     private fun textBeforeIsWordThenSpace(ic: InputConnection): Boolean {
@@ -2195,6 +2334,7 @@ class MyKeyboardIME : InputMethodService() {
 
     /** Replace the word being typed with a tapped suggestion, then add a space. */
     private fun onSuggestionTapped(text: String) {
+        takeBackEndMark()
         val ic = currentInputConnection ?: return
         if (text.startsWith(UNDO_MARK)) {
             val pending = pendingCorrection
@@ -2240,6 +2380,8 @@ class MyKeyboardIME : InputMethodService() {
         corrTyped = null
         acceptWord = null
         finishWord(word, 1f)
+        punctuateSoon(ic)
+        scheduleEndMark()
         autoSpaced = true
         punctAttached = false
         // A space was committed with the word, so a quick second space can still make a period.
@@ -2315,6 +2457,10 @@ class MyKeyboardIME : InputMethodService() {
         exitWordMode()
         currentWord.clear()
         recentlyLearned.clear()
+        endMark = null
+        noEndMarkFor = null
+        uiHandler.removeCallbacks(endMarkRunnable)
+        punctuationWorker.execute { typedPunctuator.reset() }
         pendingCorrection = null
         pendingCorrectionTail = " "
         autocorrectSuppressedWord = null
@@ -2360,6 +2506,7 @@ class MyKeyboardIME : InputMethodService() {
         uiHandler.removeCallbacks(predictionRunnable)
         uiHandler.removeCallbacks(flushRunnable)
         uiHandler.removeCallbacks(resyncRunnable)
+        uiHandler.removeCallbacks(endMarkRunnable)
         stopListening()
         WordPredictor.flush()
     }
@@ -2392,6 +2539,12 @@ class MyKeyboardIME : InputMethodService() {
         const val CONTEXT_CHARS = 100
         /** Quiet time after typing before the word is re-read from the text. */
         const val RESYNC_DELAY_MS = 300L
+        /** How much text before the cursor is read to punctuate it. */
+        const val PUNCTUATE_CHARS = 300
+        /** How much of it has to be unchanged when the mark goes in. */
+        const val CHECK_CHARS = 60
+        /** A pause this long finishes the sentence. */
+        const val END_MARK_DELAY_MS = 800L
         /** Holding the new-line key this long presses the traditional Enter (search, send, go). */
         const val ENTER_HOLD_MS = 600L
         /** Starts the suggestion that puts back what was typed before an autocorrection. */

@@ -533,7 +533,10 @@ object WordPredictor {
      * name, slang). Never a word on the junk list.
      */
     private fun isLearnedWord(w: String): Boolean =
-        user.unigramCount(w) > 0f && w !in removedWords && !user.isBlocked(w)
+        user.unigramCount(w) > 0f && hasVowel(w) && w !in removedWords && !user.isBlocked(w)
+
+    /** Letters with no vowel aren't a word. Only listed abbreviations (tv, pm) and added words get past this. */
+    private fun hasVowel(w: String): Boolean = w.any { it in "aeiouy\u00E1\u00E9\u00ED\u00F3\u00FA\u00FC" }
 
     /** General Zipf value of a dictionary word (log10 of uses per billion words), or null. */
     fun zipfOf(word: String): Double? {
@@ -553,7 +556,7 @@ object WordPredictor {
     /** Learned data in an imported file is taken back unless the word is junk or was removed. */
     fun canRestore(word: String): Boolean {
         val w = normalize(word)
-        return isLearnable(w) && w !in removedWords && !user.isBlocked(w)
+        return isLearnable(w) && hasVowel(w) && w !in removedWords && !user.isBlocked(w)
     }
 
     /** Changes whenever the set of usable words does, so other caches know to refresh. */

@@ -15,6 +15,9 @@ object KeyboardPrefs {
     private const val PREDICTION_STRENGTH = "prediction_strength"
     private const val AUTO_CAPITALIZE = "auto_capitalize"
     private const val DOUBLE_SPACE_PERIOD = "double_space_period"
+    private const val PUNCTUATE_TYPING = "punctuate_typing"
+    private const val VOICE_COMMA_PAUSE = "voice_comma_pause"
+    private const val VOICE_PERIOD_PAUSE = "voice_period_pause"
     private const val KLIPY_KEY = "klipy_api_key"
     private const val SPLIT_LAYOUT = "split_thumb_layout"
 
@@ -82,6 +85,20 @@ object KeyboardPrefs {
         prefs(context).getBoolean(DOUBLE_SPACE_PERIOD, true)
     fun setDoubleSpacePeriod(context: Context, value: Boolean) =
         prefs(context).edit().putBoolean(DOUBLE_SPACE_PERIOD, value).apply()
+
+    // Commas, periods and question marks added by themselves while typing.
+    fun getPunctuateTyping(context: Context): Boolean =
+        prefs(context).getBoolean(PUNCTUATE_TYPING, true)
+    fun setPunctuateTyping(context: Context, value: Boolean) =
+        prefs(context).edit().putBoolean(PUNCTUATE_TYPING, value).apply()
+
+    // Voice typing: a pause this long (tenths of a second, 0 = off) gets a comma / a period.
+    fun getVoiceCommaPause(context: Context): Int = prefs(context).getInt(VOICE_COMMA_PAUSE, 4)
+    fun setVoiceCommaPause(context: Context, value: Int) =
+        prefs(context).edit().putInt(VOICE_COMMA_PAUSE, value).apply()
+    fun getVoicePeriodPause(context: Context): Int = prefs(context).getInt(VOICE_PERIOD_PAUSE, 8)
+    fun setVoicePeriodPause(context: Context, value: Int) =
+        prefs(context).edit().putInt(VOICE_PERIOD_PAUSE, value).apply()
 
     // Split Thumb layout (split halves on a wide screen, compact on a narrow
     // one) instead of the original layout. The keys and their order are the
