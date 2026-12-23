@@ -1009,6 +1009,7 @@ class MyKeyboardIME : InputMethodService() {
         // Dictation shows which words this person puts together, with no finger slips in it.
         if (learningAllowed) {
             // It counts once the message is finished, if it's still there: deleted dictation teaches nothing.
+            erased = false
             dictated.add((state?.context ?: "") to text)
         }
         if (startsWithMark && state?.prevChar == ' ') ic.deleteSurroundingText(1, 0)
@@ -1437,8 +1438,8 @@ class MyKeyboardIME : InputMethodService() {
      * finger usually lands, and which letters can come next (see [TouchModel]).
      */
     private fun chooseLetterKey(x: Int, y: Int, hit: KeyView?, prior: Map<Char, Double>, typed: Int): KeyView? {
-        // Right after a backspace inside a word, every key is its ordinary size.
-        val plain = plainKeys && currentWord.isNotEmpty() && typed == currentWord.length
+        // Right after a backspace, every key is its ordinary size, the first letter of a word included.
+        val plain = plainKeys && typed == currentWord.length
         val i = TouchModel.choose(touchKeys, x.toFloat(), y.toFloat(), prior, typed, predictionStrength, touchProfile, plain)
         return if (i >= 0) letterRects[i].key else hit
     }
@@ -1465,7 +1466,7 @@ class MyKeyboardIME : InputMethodService() {
         val word = currentWord.toString() + heldLetterTouches().mapNotNull { t -> letterOf(t.key!!.config) }.joinToString("")
         val across = ((x - under.cx) / under.w * 100).toInt()
         val down = ((y - under.cy) / under.h * 100).toInt()
-        val normal = if (plainKeys && currentWord.isNotEmpty()) " normal keys" else ""
+        val normal = if (plainKeys) " normal keys" else ""
         TouchLog.touch(currentInputEditorInfo?.packageName, word, under.letter, typed, prior, priorActive(), "($across%,$down%)$normal")
     }
 
@@ -1482,6 +1483,8 @@ class MyKeyboardIME : InputMethodService() {
 
     /** What the word looked like each time backspace was reached for: one of these may be a finished typo. */
     private val beforeBackspace = ArrayList<String>()
+    /** Autocorrect changed the word being finished, so its ending isn't what the person typed. */
+    private var autoChanged = false
 
     private fun noteBackspace() {
         erased = true
@@ -1498,6 +1501,12 @@ class MyKeyboardIME : InputMethodService() {
      * and a real word that was replaced is a change of mind, not a typo.
      */
     private fun learnFix(word: String) {
+        val guessed = autoChanged
+        autoChanged = false
+        if (guessed) {
+            beforeBackspace.clear()
+            return
+        }
         val right = WordPredictor.normalize(word)
         val typo = beforeBackspace.map { WordPredictor.normalize(it) }.lastOrNull {
             it != right && it.length >= 2 && it.length >= right.length - 1 && !right.startsWith(it)
@@ -1609,6 +1618,7 @@ class MyKeyboardIME : InputMethodService() {
                 textEndsWithWord(ic, pending.second, pendingCorrectionTail)
             ) {
                 undoCorrection(ic, pending, keepTail = false)
+                plainKeys = true
             } else {
                 // selStart/selEnd are kept current by onUpdateSelection, so there's no
                 // blocking question to the app on every backspace.
@@ -1616,6 +1626,7 @@ class MyKeyboardIME : InputMethodService() {
                     ic.commitText("", 1)
                     selEnd = selStart
                     currentWord.clear()
+                    plainKeys = true
                 } else {
                     ic.deleteSurroundingText(1, 0)
                     val last = currentWord.lastOrNull()
@@ -1640,6 +1651,7 @@ class MyKeyboardIME : InputMethodService() {
             return
         }
 
+        erased = false
         pendingCorrection = null
         if (config.action != KeyAction.SPACE) {
             spaceAfterWord = false
@@ -1887,6 +1899,7 @@ class MyKeyboardIME : InputMethodService() {
     }
 
     private fun countSwap(typed: String, corrected: String) {
+        autoChanged = true
         if (!learningAllowed) return
         Swaps.made(WordPredictor.normalize(typed), WordPredictor.normalize(corrected))
         scheduleFlush()
@@ -2438,6 +2451,7 @@ class MyKeyboardIME : InputMethodService() {
         }
         val typed = currentWord.toString()
         if (typed.isEmpty() || text.isEmpty()) return
+        erased = false
 
         val word = text
 
