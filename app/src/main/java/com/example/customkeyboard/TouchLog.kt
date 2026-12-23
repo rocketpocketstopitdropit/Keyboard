@@ -38,5 +38,5 @@ object TouchLog {
     }
 
     /** Newest first. */
-    fun text(): String = lines.reversed().joinToString("\n")
+    fun text(): String = lines.asReversed().joinToString("\n")
 }
