@@ -10,7 +10,6 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
-import android.text.TextUtils
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -334,9 +333,12 @@ object KeyboardBuilder {
         }
 
         val suggestionViews = mutableListOf<TextView>()
-        val suggestionStrip = LinearLayout(context).apply {
+        val suggestionRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+        }
+        // Three words show at once; swipe sideways for the rest.
+        val suggestionStrip = SuggestionScroller(context).apply {
             if (palette != null) {
                 setPadding(dp(4), 0, dp(4), 0)
                 background = GradientDrawable().apply {
@@ -347,33 +349,28 @@ object KeyboardBuilder {
                 visibility = View.GONE
             }
         }
-        for (slot in 0 until 3) {
-            if (slot > 0) {
-                suggestionStrip.addView(
-                    View(context).apply { setBackgroundColor(Color.argb(70, 255, 255, 255)) },
-                    LinearLayout.LayoutParams(dp(1), dp(20))
-                )
-            }
+        val slotHeight = dp(if (splitStyle) 40 else 36)
+        suggestionStrip.addView(suggestionRow, FrameLayout.LayoutParams(wrapContent, slotHeight))
+        repeat(Autocorrector.MAX_CHIPS) {
             val tv = TextView(context).apply {
                 textSize = 16f
                 gravity = Gravity.CENTER
                 setTextColor(palette?.text ?: Color.WHITE)
                 maxLines = 1
-                ellipsize = TextUtils.TruncateAt.END
-                setPadding(dp(4), 0, dp(4), 0)
+                setPadding(dp(8), 0, dp(8), 0)
                 isClickable = true
+                visibility = View.GONE
                 setOnClickListener {
                     val word = text.toString()
                     if (word.isNotEmpty()) onSuggestion(word)
                 }
             }
-            val lp = if (splitStyle && wide) LinearLayout.LayoutParams(dp(wideSlotDp), dp(40))
-            else LinearLayout.LayoutParams(0, dp(36), 1f)
             suggestionViews.add(tv)
-            suggestionStrip.addView(tv, lp)
+            suggestionRow.addView(tv, LinearLayout.LayoutParams(wrapContent, slotHeight))
             flickUpAware(tv)
         }
-        flickUpAware(suggestionStrip)
+        // On the row, not the scroller: a listener there would swallow the swipes.
+        flickUpAware(suggestionRow)
         if (!splitStyle) {
             // On the original layout the hotkeys sit where the suggestions go when not typing.
             flickUpAware(iconStrip)
@@ -426,7 +423,7 @@ object KeyboardBuilder {
             // The hotkeys take exactly the room they need, so the last one (the mic) is never cut off.
             line.addView(iconStrip, LinearLayout.LayoutParams(wrapContent, stripHeight))
             line.addView(View(context), LinearLayout.LayoutParams(0, 1, 1f))
-            line.addView(suggestionStrip, LinearLayout.LayoutParams(wrapContent, dp(40)))
+            line.addView(suggestionStrip, LinearLayout.LayoutParams(dp(wideSlotDp * 3 + 8), dp(40)))
             line.addView(View(context), LinearLayout.LayoutParams(0, 1, 1f))
             // Stop short of the Enter key instead of running underneath it.
             stripHost.addView(

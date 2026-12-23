@@ -58,8 +58,7 @@ object Autocorrector {
         "theres" to "there's",
         // "l" typed as "i": two keys apart, so the distance check alone picks "kobe".
         "iove" to "love",
-        "dnt" to "don't",
-        "dyt" to "don't"
+        "dnt" to "don't"
     )
 
     private val I_CONTRACTIONS = setOf("i'm", "i'll", "i've", "i'd")
@@ -215,7 +214,10 @@ object Autocorrector {
         CONTRACTIONS[lower]?.let { return it }
 
         val best = nearWords(lower, previousWord).firstOrNull() ?: return null
-        return if (best != lower) best else null
+        if (best == lower) return null
+        // Not close enough to be sure: leave it as typed (it's still offered in the bar).
+        if (!isSure(lower, best)) return null
+        return best
     }
 
     private var nearTyped: String? = null
@@ -265,44 +267,63 @@ object Autocorrector {
 
     private const val NEAR_COUNT = 4
 
+    /** Whether [typed] is close enough to [word] to be changed to it without asking. */
+    private fun isSure(typed: String, word: String): Boolean {
+        val distance = typoDistance(typed, word, 3.0, Workspace(maxOf(typed.length, word.length) + 4)) - 1e-9
+        if (typed.length <= 4) {
+            // One slip only: "dyt" is not "cut", and "sugg" is not "sigh".
+            if (distance > SHORT_SURE) return false
+            if (typed.length == word.length && !isSwap(typed, word) && typed.indices.count { typed[it] != word[it] } > 1) return false
+        }
+        // The start of a longer word ("recie"): more likely unfinished than another word.
+        if (distance > UNFINISHED_SURE && typed.length >= 4 && !word.startsWith(typed) && WordPredictor.startsAWord(typed)) return false
+        return typed[0] == word[0] || distance <= OTHER_START_SURE
+    }
+
+    private const val SHORT_SURE = 1.0
+    private const val UNFINISHED_SURE = 0.6
+    private const val OTHER_START_SURE = 0.6
+
     // ---------- the suggestion bar (shared by the keyboard and the lookup in settings) ----------
 
-    /** The three slots of the suggestion bar. [best] is what a flick up on space accepts. */
-    class Bar(val left: String?, val centre: String?, val right: String?, val best: String?, val words: List<String>)
+    /** The suggestion bar, left to right. [best] is what a flick up on space accepts. */
+    class Bar(val chips: List<String>, val best: String?)
 
     /**
-     * What the suggestion bar shows for [typed] after [previousWord]: the
-     * autocorrection, then words that start with what was typed, then the
-     * closest real words. If the typed word isn't a real word (or would be
-     * corrected) it also appears on the left in quotes, to keep it as typed.
-     * [shape] matches each word to the typed capitals.
+     * What the suggestion bar shows for [typed] after [previousWord]: the best
+     * guess, the next guesses, and the best guess's other forms (plays,
+     * played, playing) in an order that never changes. Once the plain word is
+     * all typed the forms come first. [shape] matches each word to the typed
+     * capitals.
      */
     fun bar(typed: String, previousWord: String, shape: (String) -> String = { it }): Bar {
-        val words = ArrayList<String>()
-        val correction = correctionFor(typed, previousWord)
-        correction?.let { words.add(shape(it)) }
-        fun offer(w: String) {
-            val shown = shape(w)
-            if (words.none { it.equals(shown, ignoreCase = true) }) words.add(shown)
-        }
-        for (w in WordPredictor.suggestions(previousWord, typed, 4)) offer(w)
+        val guesses = ArrayList<String>()
+        fun offer(w: String) { if (w !in guesses) guesses.add(w) }
+        correctionFor(typed, previousWord)?.let { offer(it) }
+        for (w in WordPredictor.suggestions(previousWord, typed, 6)) offer(w)
         // Nothing (or little) starts with a mistyped word, so offer the closest real words too.
-        if (words.size < 3) {
-            for (w in nearMatches(typed, previousWord)) {
-                offer(w)
-                if (words.size >= 3) break
-            }
+        if (guesses.size < 3) for (w in nearMatches(typed, previousWord)) offer(w)
+        val best = guesses.firstOrNull() ?: return Bar(emptyList(), null)
+
+        val forms = WordForms.of(best) { WordPredictor.isListed(it) }
+        val base = forms[0]
+        val lower = WordPredictor.normalize(typed)
+        // "play", "playe", "lovi": the word is settled, only its ending is open.
+        val settled = forms.size > 1 && lower.startsWith(if (base.length > 3) base.trimEnd('e', 'y') else base)
+        val order = LinkedHashSet<String>()
+        if (settled) {
+            order.addAll(forms)
+            order.addAll(guesses)
+        } else {
+            order.addAll(guesses.take(3))
+            if (forms.size > 1) order.addAll(forms)
+            order.addAll(guesses)
         }
-        val best = words.getOrNull(0)
-        val literal = if (typed.length >= 2 && typed.last() != '\'' && typed.last() != '\u2019' &&
-            (!WordPredictor.isKnown(typed) || correction != null)
-        ) "\"" + typed + "\"" else null
-        return when {
-            literal != null && best != null -> Bar(literal, best, words.getOrNull(1), best, words)
-            literal != null -> Bar(null, literal, null, null, words)
-            else -> Bar(words.getOrNull(1), best ?: typed, words.getOrNull(2), best, words)
-        }
+        return Bar(order.take(MAX_CHIPS).map(shape), shape(best))
     }
+
+    /** As many words as the suggestion bar can scroll through. */
+    const val MAX_CHIPS = 14
 
     // ---------- explaining a correction ----------
 

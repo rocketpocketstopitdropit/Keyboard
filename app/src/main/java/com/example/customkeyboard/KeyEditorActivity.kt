@@ -163,12 +163,13 @@ class KeyEditorActivity : Activity() {
                             clipboard.setPrimaryClip(ClipData.newPlainText("Touch log", log))
                         }
                     }
+                    .setNeutralButton("Clear") { _, _ -> confirm("Clear the touch log?") { TouchLog.clear() } }
                     .setNegativeButton("Close", null)
                     .show()
             }
         })
         controls.addView(TextView(this).apply {
-            text = "The last 400 letters: the word the keyboard thought you were typing, the key under your finger, " +
+            text = "About the last 1,500 letters and changes: the word the keyboard thought you were typing, the key under your finger, " +
                     "what it typed and what it expected. Cleared when the keyboard restarts; never sent anywhere."
             textSize = 12f
             alpha = 0.7f
@@ -287,13 +288,13 @@ class KeyEditorActivity : Activity() {
             }
             val bar = Autocorrector.bar(st.word, "")
             out.append("Suggestion bar while typing it: ")
-                .append(listOf(bar.left, bar.centre, bar.right).joinToString("  |  ") { it ?: "—" })
+                .append(bar.chips.joinToString("  |  "))
             lookupResult.text = out.toString()
 
             // Tap a related word to look that one up too.
             val related = LinkedHashSet<String>()
             correction?.let { related.add(WordPredictor.normalize(it)) }
-            for (w in bar.words) related.add(WordPredictor.normalize(w))
+            for (w in bar.chips) related.add(WordPredictor.normalize(w))
             if (!st.usable) for (w in Autocorrector.nearMatches(st.word)) related.add(w)
             related.remove(st.word)
             for (w in related) {

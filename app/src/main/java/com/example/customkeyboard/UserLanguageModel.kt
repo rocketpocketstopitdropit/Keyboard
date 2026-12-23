@@ -21,6 +21,8 @@ class UserLanguageModel {
 
     private val unigrams = HashMap<String, Float>()
     private val bigrams = HashMap<String, HashMap<String, Float>>()
+    /** "two words" -> what this person says next, learned from finished messages. */
+    private val trigrams = HashMap<String, HashMap<String, Float>>()
     private var unigramTotal = 0f
     private var eventsSinceMaintenance = 0
     private var eventsSinceSave = 0
@@ -63,12 +65,17 @@ class UserLanguageModel {
                         val c = parts[3].toFloatOrNull() ?: return@forEachLine
                         bigrams.getOrPut(parts[1]) { HashMap() }[parts[2]] = c
                     }
+                    parts.size == 4 && parts[0] == "T" -> {
+                        val c = parts[3].toFloatOrNull() ?: return@forEachLine
+                        trigrams.getOrPut(parts[1]) { HashMap() }[parts[2]] = c
+                    }
                 }
             }
         } catch (e: Exception) {
             // A damaged file just means starting fresh.
             unigrams.clear()
             bigrams.clear()
+            trigrams.clear()
         }
         unigramTotal = unigrams.values.sum()
         vocabularyVersion++
@@ -164,6 +171,16 @@ class UserLanguageModel {
     }
 
     private fun inListOrMarker(word: String): Boolean = word == WordPredictor.START || inDictionary(word)
+
+    fun trigramRow(twoWords: String): Map<String, Float>? = trigrams[twoWords]
+
+    /** [word] came after [twoWords] in something the person finished writing. */
+    fun learnAfterTwo(twoWords: String, word: String) {
+        val row = trigrams.getOrPut(twoWords) { HashMap() }
+        row[word] = (row[word] ?: 0f) + 1f
+        dataVersion++
+        eventsSinceSave++
+    }
 
     fun wordsUsedAtLeast(count: Float): List<String> =
         unigrams.entries.filter { it.value >= count }.map { it.key }
@@ -285,6 +302,14 @@ class UserLanguageModel {
             }
             if (e.value.isEmpty()) rowIt.remove()
         }
+        val tIt = trigrams.entries.iterator()
+        while (tIt.hasNext()) {
+            val e = tIt.next()
+            if (!e.key.split(' ').all(keep) || (e.value.keys.removeAll { !keep(it) } && e.value.isEmpty())) {
+                tIt.remove()
+                changed = true
+            }
+        }
         if (changed) {
             unigramTotal = unigrams.values.sum()
             vocabularyVersion++
@@ -296,6 +321,7 @@ class UserLanguageModel {
     fun clear(context: Context) {
         unigrams.clear()
         bigrams.clear()
+        trigrams.clear()
         unigramTotal = 0f
         vocabularyVersion++
         dataVersion++
@@ -335,6 +361,11 @@ class UserLanguageModel {
             }
             if (row.isEmpty()) rowIt.remove()
         }
+        for (row in trigrams.values) {
+            for (e in row.entries) e.setValue(e.value * PAIR_DECAY)
+            row.entries.removeAll { it.value < MIN_KEEP_PAIR }
+        }
+        trigrams.entries.removeAll { it.value.isEmpty() }
         if (unigrams.size > MAX_UNIGRAMS) {
             val cutoff = unigrams.values.sorted()[unigrams.size - MAX_UNIGRAMS]
             unigrams.entries.removeAll { it.value < cutoff && inListOrMarker(it.key) }
@@ -358,6 +389,9 @@ class UserLanguageModel {
         eventsSinceSave = 0
         val sb = StringBuilder()
         for ((w, c) in unigrams) sb.append("U\t").append(w).append('\t').append(c).append('\n')
+        for ((p, row) in trigrams) {
+            for ((w, c) in row) sb.append("T\t").append(p).append('\t').append(w).append('\t').append(c).append('\n')
+        }
         for ((p, row) in bigrams) {
             for ((w, c) in row) {
                 sb.append("B\t").append(p).append('\t').append(w).append('\t').append(c).append('\n')

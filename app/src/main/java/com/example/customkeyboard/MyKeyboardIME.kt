@@ -1433,8 +1433,9 @@ class MyKeyboardIME : InputMethodService() {
      * finger usually lands, and which letters can come next (see [TouchModel]).
      */
     private fun chooseLetterKey(x: Int, y: Int, hit: KeyView?, prior: Map<Char, Double>, typed: Int): KeyView? {
-        val undone = rejectedLetter?.takeIf { typed == currentWord.length && currentWord.contentEquals(rejectedAt) }
-        val i = TouchModel.choose(touchKeys, x.toFloat(), y.toFloat(), prior, typed, predictionStrength, touchProfile, undone)
+        // Right after a backspace inside a word, every key is its ordinary size.
+        val plain = plainKeys && currentWord.isNotEmpty() && typed == currentWord.length
+        val i = TouchModel.choose(touchKeys, x.toFloat(), y.toFloat(), prior, typed, predictionStrength, touchProfile, plain)
         return if (i >= 0) letterRects[i].key else hit
     }
 
@@ -1460,26 +1461,23 @@ class MyKeyboardIME : InputMethodService() {
         val word = currentWord.toString() + heldLetterTouches().mapNotNull { t -> letterOf(t.key!!.config) }.joinToString("")
         val across = ((x - under.cx) / under.w * 100).toInt()
         val down = ((y - under.cy) / under.h * 100).toInt()
-        TouchLog.touch(currentInputEditorInfo?.packageName, word, under.letter, typed, prior, priorActive(), "($across%,$down%)")
+        val normal = if (plainKeys && currentWord.isNotEmpty()) " normal keys" else ""
+        TouchLog.touch(currentInputEditorInfo?.packageName, word, under.letter, typed, prior, priorActive(), "($across%,$down%)$normal")
     }
 
-    /** The letter that was just backspaced, and the word as it stood without it. */
-    private var rejectedLetter: Char? = null
-    private val rejectedAt = StringBuilder()
-    /** Whether the last key was backspace; deleting several letters doesn't say which one was wrong. */
-    private var deleting = false
+    /**
+     * Set by backspace, cleared by the next letter: the person just said the
+     * last letter was wrong, so nothing is predicted for the one replacing it.
+     */
+    private var plainKeys = false
 
     private fun noteDeletedLetter(letter: Char?) {
-        rejectedLetter = if (deleting || letter == null || !letter.isLetter()) null else letter.lowercaseChar()
-        rejectedAt.setLength(0)
-        rejectedAt.append(currentWord)
-        deleting = true
-        if (learningAllowed && letter != null) TouchLog.note("backspaced $letter")
+        plainKeys = true
+        if (learningAllowed && letter != null) TouchLog.note("backspaced $letter, keys back to normal size")
     }
 
     private fun noteTypedLetter() {
-        rejectedLetter = null
-        deleting = false
+        plainKeys = false
         val tap = tapNow
         if (wordTaps.size != currentWord.length - 1) wordTaps.clear()
         else if (tap != null) wordTaps.add(tap)
@@ -1523,6 +1521,7 @@ class MyKeyboardIME : InputMethodService() {
             val letter = letterOf(key.config) ?: return false
             if ((prior[letter] ?: 0.0) < 0.2) return false
             stripTouches.add(id)
+            view.parent?.requestDisallowInterceptTouchEvent(true)
             pointerDown(id, x, y)
             return true
         }
@@ -1850,6 +1849,7 @@ class MyKeyboardIME : InputMethodService() {
     /** Remember an automatic change so backspace or the ↶ suggestion can undo it. */
     private fun rememberFix(typed: String, corrected: String, tail: String) {
         pendingCorrection = typed to corrected
+        if (learningAllowed) TouchLog.note("changed \"$typed\" to \"$corrected\"")
         pendingCorrectionPrev = previousWord
         pendingCorrectionTail = tail
         recentFixes.remove(corrected.lowercase())
@@ -2114,6 +2114,44 @@ class MyKeyboardIME : InputMethodService() {
     }
 
     /** After a pause: if the cursor moved or the text changed underneath, re-read the word. */
+    // ---------- Learning from finished messages ----------
+
+    /** What's in the text box, as of the last pause; learned from once it's sent or left. */
+    private var draft = ""
+    /** What was already in the box when it was opened: not something just written. */
+    private var draftStart: String? = null
+    private val learnedSentences = LinkedHashSet<Int>()
+
+    private fun watchDraft(ic: InputConnection, state: TextState) {
+        if (!learningAllowed) return
+        val after = ic.getTextAfterCursor(DRAFT_CHARS, 0)?.toString() ?: ""
+        if (state.prevChar == null && after.isEmpty()) {
+            // Emptied: the message was sent.
+            draftDone()
+            draftStart = ""
+            return
+        }
+        val text = (ic.getTextBeforeCursor(DRAFT_CHARS, 0)?.toString() ?: "") + after
+        if (draftStart == null) draftStart = text
+        draft = text
+    }
+
+    private fun draftDone() {
+        val text = draft
+        val before = draftStart ?: ""
+        draft = ""
+        draftStart = null
+        if (!learningAllowed || text.isEmpty()) return
+        // Each sentence once, however often the box is left and opened again.
+        for (part in text.split('.', '!', '?', '\n')) {
+            val sentence = part.trim()
+            if (sentence.count { it == ' ' } < 2 || before.contains(sentence)) continue
+            if (!learnedSentences.add(sentence.hashCode())) continue
+            WordPredictor.learnFinished(sentence)
+        }
+        while (learnedSentences.size > 300) learnedSentences.remove(learnedSentences.first())
+    }
+
     private fun resyncFromText() {
         if (gifMode || wordMode || selStart != selEnd) return
         val waited = SystemClock.uptimeMillis() - lastKeyTime
@@ -2130,6 +2168,7 @@ class MyKeyboardIME : InputMethodService() {
             return
         }
         if (applyTextState(state)) updatePrediction()
+        watchDraft(ic, state)
     }
 
     /** True when the cursor sits right in front of more letters (splitting a word). */
@@ -2178,8 +2217,7 @@ class MyKeyboardIME : InputMethodService() {
         }
         currentWord.clear()
         wordTaps.clear()
-        rejectedLetter = null
-        deleting = false
+        plainKeys = false
         wordAfterDigit = false
     }
 
@@ -2247,6 +2285,23 @@ class MyKeyboardIME : InputMethodService() {
      * isn't a real word, it also appears on the left in quotes: tapping that
      * keeps it as typed, without saving it to your own words.
      */
+    private var shownFor = ""
+
+    /** Fills the bar; [best] is in bold. It starts from the left again for each new set of words. */
+    private fun showChips(chips: List<CharSequence>, best: String?) {
+        for ((i, tv) in suggestionViews.withIndex()) {
+            val chip = chips.getOrNull(i)
+            tv.text = chip ?: ""
+            tv.visibility = if (chip == null) View.GONE else View.VISIBLE
+            tv.setTypeface(null, if (best != null && chip.toString() == best) Typeface.BOLD else Typeface.NORMAL)
+        }
+        val key = chips.joinToString(" ")
+        if (key != shownFor) {
+            shownFor = key
+            suggestionStrip?.scrollTo(0, 0)
+        }
+    }
+
     private fun updateSuggestions() {
         if (gifMode || wordMode) return
         val icons = iconStrip ?: return
@@ -2257,10 +2312,7 @@ class MyKeyboardIME : InputMethodService() {
         val undo = pendingCorrection
         if (typed.isEmpty() && undo != null && autocorrectAllowed && suggestionViews.size >= 3) {
             acceptWord = null
-            suggestionViews[0].text = UNDO_MARK + undo.first
-            suggestionViews[0].setTypeface(null, Typeface.NORMAL)
-            suggestionViews[1].text = ""
-            suggestionViews[2].text = ""
+            showChips(listOf(UNDO_MARK + undo.first), null)
             if (!suggestionsSeparate) icons.visibility = View.GONE
             strip.visibility = View.VISIBLE
             return
@@ -2270,7 +2322,7 @@ class MyKeyboardIME : InputMethodService() {
             acceptWord = null
             if (suggestionsSeparate) {
                 // The suggestion spot stays where it is, just empty.
-                for (tv in suggestionViews) tv.text = ""
+                showChips(emptyList(), null)
             } else {
                 strip.visibility = View.GONE
                 icons.visibility = View.VISIBLE
@@ -2279,18 +2331,8 @@ class MyKeyboardIME : InputMethodService() {
         }
 
         val bar = Autocorrector.bar(typed, previousWord) { matchCase(typed, it) }
-        val best = bar.best
-        val left: CharSequence? = bar.left
-        val centre: CharSequence? = if (best != null && bar.centre == best) ghostText(best, typed) else bar.centre
-        val right: CharSequence? = bar.right
-        acceptWord = best
-
-        val slots = arrayOf(left, centre, right)
-        for (i in 0 until 3) {
-            val tv = suggestionViews[i]
-            tv.text = slots[i] ?: ""
-            tv.setTypeface(null, if (i == 1) Typeface.BOLD else Typeface.NORMAL)
-        }
+        acceptWord = bar.best
+        showChips(bar.chips.map { if (it == bar.best) ghostText(it, typed) else it }, bar.best)
         if (!suggestionsSeparate) icons.visibility = View.GONE
         strip.visibility = View.VISIBLE
     }
@@ -2310,9 +2352,7 @@ class MyKeyboardIME : InputMethodService() {
         val typed = currentWord.toString()
         if (typed.isEmpty() || text.isEmpty()) return
 
-        // The quoted word means "keep what I typed". It isn't added to the person's words.
-        val isLiteral = text.length >= 3 && text.first() == '"' && text.last() == '"'
-        val word = if (isLiteral) text.substring(1, text.length - 1) else text
+        val word = text
 
         if (word != typed) {
             // The word being typed has to be exactly what's behind the cursor, or
@@ -2330,8 +2370,6 @@ class MyKeyboardIME : InputMethodService() {
         } else {
             ic.commitText(" ", 1)
         }
-        // Kept as typed, but never saved: words are only added in settings.
-        if (isLiteral) keepAsTyped.add(WordPredictor.normalize(word))
         // Backspace right after (or the ↶ suggestion) undoes the swap, just like an autocorrection.
         if (word != typed) {
             rememberFix(typed, word, " ")
@@ -2428,6 +2466,10 @@ class MyKeyboardIME : InputMethodService() {
         predictionStrength = KeyboardPrefs.getPredictionStrength(this)
         selStart = info?.initialSelStart ?: 0
         selEnd = info?.initialSelEnd ?: 0
+        if (!restarting) {
+            draft = ""
+            draftStart = null
+        }
         applyFieldPolicy(info)
         loadHaptics()
         if (!restarting) {
@@ -2446,6 +2488,12 @@ class MyKeyboardIME : InputMethodService() {
             previousWord = contextBefore
         }
         if (restarting) TouchLog.note("the app reconnected mid-typing")
+        if (!restarting && learningAllowed) {
+            // Text that was already there isn't something just written.
+            val ic = currentInputConnection
+            draftStart = (ic?.getTextBeforeCursor(DRAFT_CHARS, 0)?.toString() ?: "") +
+                    (ic?.getTextAfterCursor(DRAFT_CHARS, 0)?.toString() ?: "")
+        }
         refreshLetterPrior()
         updateSuggestions()
     }
@@ -2469,6 +2517,7 @@ class MyKeyboardIME : InputMethodService() {
         uiHandler.removeCallbacks(flushRunnable)
         uiHandler.removeCallbacks(resyncRunnable)
         stopListening()
+        draftDone()
         WordPredictor.flush()
         TouchProfiles.save(this)
     }
@@ -2501,6 +2550,8 @@ class MyKeyboardIME : InputMethodService() {
         const val CONTEXT_CHARS = 100
         /** Quiet time after typing before the word is re-read from the text. */
         const val RESYNC_DELAY_MS = 300L
+        /** How much of a message is looked at, each side of the cursor. */
+        const val DRAFT_CHARS = 1500
         /** Holding the new-line key this long presses the traditional Enter (search, send, go). */
         const val ENTER_HOLD_MS = 600L
         /** Starts the suggestion that puts back what was typed before an autocorrection. */

@@ -5,12 +5,12 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * The last few hundred letter touches and why each became the letter it did,
+ * The latest letter touches and why each became the letter it did,
  * for working out what went wrong. Held in memory only: it's gone when the
  * keyboard restarts, and password and private boxes are never logged.
  */
 object TouchLog {
-    private const val MAX = 400
+    private const val MAX = 1500
     private val lines = ArrayDeque<String>()
     private val clock = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
 
@@ -36,6 +36,8 @@ object TouchLog {
         lines.addLast(clock.format(Date()) + " " + text)
         while (lines.size > MAX) lines.removeFirst()
     }
+
+    fun clear() = lines.clear()
 
     /** Newest first. */
     fun text(): String = lines.asReversed().joinToString("\n")

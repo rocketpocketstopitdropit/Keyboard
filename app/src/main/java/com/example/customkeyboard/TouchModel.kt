@@ -16,8 +16,8 @@ object TouchModel {
     private const val SIGMA = 0.4
     /** A key further away than this is never picked (squared). */
     private const val MAX_D2 = 1.1
-    /** The reach of a letter that is the only one possible. */
-    private const val ONLY_D2 = 1.3
+    /** Keys whose middles are closer than this (squared) are neighbours. */
+    private const val NEIGHBOUR_D2 = 1.4
     /** How unlikely a possible-but-rare next letter can count as. */
     private const val FLOOR = 0.001
     /** This close to the middle, a key is typed however unlikely its letter, as long as some word has it there. */
@@ -28,58 +28,75 @@ object TouchModel {
     private const val IMPOSSIBLE_COST = 6.0
     /** Letters of the word needed before "no word has that" is taken at its word. */
     private const val SURE_AFTER = 3
-    /** What a letter the person just deleted here costs. */
-    private const val REJECTED_COST = 3.0
-
     /**
      * The index in [keys] of the letter meant by a touch at ([x], [y]), or -1
      * if none is near.
      *
      * [prior] is how likely each letter is next (empty = no idea), [typed] how
-     * many letters of the word are already there, [strength] 0-100, and
-     * [rejected] the letter the person just backspaced at this very spot.
+     * many letters of the word are already there (all of them count towards
+     * [prior], from the first), and [strength] 0-100. [plain] means the person
+     * just used backspace: whatever was expected was wrong, so every key is
+     * its ordinary size until the next letter.
      */
     fun choose(
         keys: List<Key>, x: Float, y: Float, prior: Map<Char, Double>, typed: Int,
-        strength: Int, profile: TouchProfile?, rejected: Char?
+        strength: Int, profile: TouchProfile?, plain: Boolean
     ): Int {
+        if (keys.isEmpty()) return -1
+        if (plain) return nearest(keys, x, y, null).first
+        val (nearest, distance) = nearest(keys, x, y, profile)
+        val near = keys[nearest]
         val most = prior.values.maxOrNull() ?: 0.0
         val weight = if (most > 0.0) 0.7 * strength / 100.0 else 0.0
-        val sure = weight > 0.0 && typed >= SURE_AFTER
-        val d2 = DoubleArray(keys.size)
-        var nearest = -1
-        for (i in keys.indices) {
-            val k = keys[i]
-            val dx = (x - k.cx) / k.w - (profile?.dx(k.letter) ?: 0f)
-            val dy = (y - k.cy) / k.h - (profile?.dy(k.letter) ?: 0f)
-            d2[i] = (dx * dx + dy * dy).toDouble()
-            if (nearest < 0 || d2[i] < d2[nearest]) nearest = i
+        if (weight <= 0.0) return nearest
+        val sure = typed >= SURE_AFTER
+
+        // Only one letter can come next ("languag" + e): its key takes in the whole of every key touching it.
+        if (sure && prior.size == 1) {
+            val i = keys.indexOfFirst { prior.containsKey(it.letter) }
+            if (i >= 0) {
+                val dx = (near.cx - keys[i].cx) / near.w
+                val dy = (near.cy - keys[i].cy) / near.h
+                return if (dx * dx + dy * dy < NEIGHBOUR_D2) i else nearest
+            }
         }
-        if (nearest < 0) return -1
-        val near = keys[nearest]
-        // The person deleted what the model insisted on: go by the finger alone.
-        val trustFinger = rejected != null && rejected != near.letter && (prior[rejected] ?: 0.0) >= most * 0.5
+
         val fits = (prior[near.letter] ?: 0.0) > 0.0
-        val core = if (fits || !sure || trustFinger) CORE else IMPOSSIBLE_CORE
-        if (near.letter != rejected && d2[nearest] < core * core) return nearest
+        val core = if (fits || !sure) CORE else IMPOSSIBLE_CORE
+        if (distance < core * core) return nearest
 
         var best = -1
         var bestScore = -Double.MAX_VALUE
         for (i in keys.indices) {
-            val only = sure && !trustFinger && prior.size == 1 && prior.containsKey(keys[i].letter)
-            if (d2[i] > (if (only) ONLY_D2 else MAX_D2)) continue
-            var score = -d2[i] / (2.0 * SIGMA * SIGMA)
-            if (weight > 0.0 && !trustFinger) {
-                val p = prior[keys[i].letter] ?: 0.0
-                score += weight * ln(max(p, FLOOR) / most)
-                if (p <= 0.0 && sure) score -= IMPOSSIBLE_COST * strength / 50.0
-            }
-            if (keys[i].letter == rejected) score -= REJECTED_COST
+            val d2 = d2(keys[i], x, y, profile)
+            if (d2 > MAX_D2) continue
+            val p = prior[keys[i].letter] ?: 0.0
+            var score = -d2 / (2.0 * SIGMA * SIGMA) + weight * ln(max(p, FLOOR) / most)
+            if (p <= 0.0 && sure) score -= IMPOSSIBLE_COST * strength / 50.0
             if (score > bestScore) {
                 bestScore = score
                 best = i
             }
         }
-        return best
+        return if (best >= 0) best else nearest
+    }
+
+    private fun d2(k: Key, x: Float, y: Float, profile: TouchProfile?): Double {
+        val dx = (x - k.cx) / k.w - (profile?.dx(k.letter) ?: 0f)
+        val dy = (y - k.cy) / k.h - (profile?.dy(k.letter) ?: 0f)
+        return (dx * dx + dy * dy).toDouble()
+    }
+
+    private fun nearest(keys: List<Key>, x: Float, y: Float, profile: TouchProfile?): Pair<Int, Double> {
+        var at = 0
+        var least = Double.MAX_VALUE
+        for (i in keys.indices) {
+            val d = d2(keys[i], x, y, profile)
+            if (d < least) {
+                least = d
+                at = i
+            }
+        }
+        return at to least
     }
 }

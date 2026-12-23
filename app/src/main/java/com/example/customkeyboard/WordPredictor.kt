@@ -766,7 +766,11 @@ object WordPredictor {
         /** Weight of the word-triple level over everything below it. */
         val lambda3: Double,
         val alpha: Double,
-        val userTotal: Double
+        val userTotal: Double,
+        /** What this person says after exactly these two words, and how far to trust it. */
+        val ownTriples: Map<String, Float>?,
+        val ownTotal: Double,
+        val ownWeight: Double
     )
 
     private var cachedPrev: String? = null
@@ -837,7 +841,12 @@ object WordPredictor {
         val total = user.unigramTotal().toDouble()
         val alpha = if (total > 0.0) minOf(MAX_USER_UNIGRAM_WEIGHT, total / (total + UNIGRAM_TRUST_SCALE)) else 0.0
 
+        val own = if (p2.isEmpty() || p1.isEmpty()) null else user.trigramRow(tripleKey)
+        val ownTotal = own?.values?.sum()?.toDouble() ?: 0.0
         return PredictionContext(
+            ownTriples = own,
+            ownTotal = ownTotal,
+            ownWeight = MAX_OWN_TRIPLE * ownTotal / (ownTotal + OWN_TRIPLE_SCALE),
             curated = curated,
             pairRow = pairRow,
             pairTotal = pairInfo?.get(0)?.toDouble() ?: 0.0,
@@ -894,6 +903,9 @@ object WordPredictor {
         if (ctx.lambda3 > 0.0 && ctx.tripleRow != null && ctx.tripleTotal > 0.0) {
             val triple = (ctx.tripleRow[word] ?: 0f) / ctx.tripleTotal
             p = ctx.lambda3 * triple + (1.0 - ctx.lambda3) * p
+        }
+        if (ctx.ownTriples != null && ctx.ownTotal > 0.0) {
+            p = ctx.ownWeight * (ctx.ownTriples[word] ?: 0f) / ctx.ownTotal + (1.0 - ctx.ownWeight) * p
         }
         return p + FLOOR
     }
@@ -1007,6 +1019,43 @@ object WordPredictor {
         val w = normalize(word)
         if (!isLearnable(w) || !isKnown(w)) return
         user.learn(contextWord(previous), w, weight)
+    }
+
+    private const val MAX_OWN_TRIPLE = 0.3
+    private const val OWN_TRIPLE_SCALE = 20.0
+
+    /** Whether a longer listed word starts with [letters]. */
+    fun startsAWord(letters: String): Boolean =
+        (letters.length + 1..minOf(letters.length + 8, 20)).any { n -> wordsOfLength(n).any { it.startsWith(letters) } }
+
+    /** In the word list or the person's own words: fit to be offered. */
+    fun isListed(word: String): Boolean = rank.containsKey(word) && !user.isBlocked(word) || user.isAdded(word)
+
+    /**
+     * Goes over a finished message and learns which word followed each two
+     * words in it. Pairs were already counted as they were typed; this needs
+     * the final text, after any fixing. The message itself isn't kept.
+     */
+    fun learnFinished(text: String) {
+        var a = ""
+        var b = START
+        for (m in TEXT_PART.findAll(text)) {
+            val part = m.value
+            if (!part[0].isLetter()) {
+                a = ""
+                b = START
+                continue
+            }
+            val w = normalize(part)
+            if (!isLearnable(w) || !isKnown(w)) {
+                a = ""
+                b = ""
+                continue
+            }
+            if (a.isNotEmpty() && b.isNotEmpty()) user.learnAfterTwo("$a $b", w)
+            a = b
+            b = w
+        }
     }
 
     /** Learns every word, and which followed which, from a stretch of finished text after [context]. */
