@@ -1009,7 +1009,7 @@ class MyKeyboardIME : InputMethodService() {
         // Dictation shows which words this person puts together, with no finger slips in it.
         if (learningAllowed) {
             // It counts once the message is finished, if it's still there: deleted dictation teaches nothing.
-            spoken.add((state?.context ?: "") to text)
+            dictated.add((state?.context ?: "") to text)
         }
         if (startsWithMark && state?.prevChar == ' ') ic.deleteSurroundingText(1, 0)
         ic.commitText((if (needsSpace) " " else "") + text + (if (text.endsWith("\n")) "" else " "), 1)
@@ -1486,7 +1486,8 @@ class MyKeyboardIME : InputMethodService() {
     private fun noteBackspace() {
         erased = true
         val word = currentWord.toString()
-        if (word.isEmpty() || plainKeys) return
+        // One entry per run of backspaces: the word as it was before the first.
+        if (word.isEmpty() || (plainKeys && beforeBackspace.isNotEmpty())) return
         if (beforeBackspace.size == 8) beforeBackspace.removeAt(0)
         beforeBackspace.add(word)
     }
@@ -2174,7 +2175,7 @@ class MyKeyboardIME : InputMethodService() {
     /** Finished sentences waiting for the keyboard to close; nothing is worked out while it's in use. */
     private val toLearn = ArrayList<String>()
     /** Dictated text in this box (what came before it, and the text). */
-    private val spoken = ArrayList<Pair<String, String>>()
+    private val dictated = ArrayList<Pair<String, String>>()
     private val spokenToLearn = ArrayList<Pair<String, String>>()
     /** Backspace was the last thing used, so an empty box means deleted, not sent. */
     private var erased = false
@@ -2195,7 +2196,7 @@ class MyKeyboardIME : InputMethodService() {
             // Emptied: the message was sent, unless it was backspaced away.
             if (erased) {
                 draft = ""
-                spoken.clear()
+                dictated.clear()
             }
             draftDone()
             draftStart = ""
@@ -2216,8 +2217,8 @@ class MyKeyboardIME : InputMethodService() {
         val before = draftStart ?: ""
         draft = ""
         draftStart = null
-        val said = ArrayList(spoken)
-        spoken.clear()
+        val said = ArrayList(dictated)
+        dictated.clear()
         if (!learningAllowed || text.isEmpty()) return
         for ((context, words) in said) {
             var previous = context
@@ -2554,7 +2555,7 @@ class MyKeyboardIME : InputMethodService() {
         selStart = info?.initialSelStart ?: 0
         selEnd = info?.initialSelEnd ?: 0
         if (!restarting) {
-            spoken.clear()
+            dictated.clear()
             erased = false
             draft = ""
             draftStart = null
