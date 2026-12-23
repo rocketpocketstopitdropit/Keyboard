@@ -113,7 +113,7 @@ object WordListFile {
             w == WordPredictor.START -> true
             hasAdded && w in newAdded -> true
             hasAdded && w in oldAdded -> false
-            else -> WordPredictor.isKnown(w)
+            else -> WordPredictor.isKnown(w) || WordPredictor.canRestore(w)
         }
         fun count(s: String?, lineNo: Int): Float? {
             if (s == null) return 1f

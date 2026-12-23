@@ -37,9 +37,16 @@ import kotlin.math.pow
  * assets/wordlist.txt: one word per line, most common first, with an
  * optional tab-separated Zipf value (log10 of uses per billion words, e.g.
  * "the\t7.73"). With Zipf values those real frequencies are the prior;
- * built-in words and the extra lists (wordlist2.txt, wordlist3.txt,
- * wordlist4.txt) are added at the rarest listed frequency. Without Zipf
+ * built-in words are added at the rarest listed frequency. Without Zipf
  * values everything is ranked after the built-in words, as before.
+ * The list is kept to about 10,000 everyday words on purpose: only these
+ * (plus the person's own) are suggested, used as corrections, or steer
+ * the touch model.
+ *
+ * assets/keep_words.txt: correctly spelled but less common words. They are
+ * left alone when typed instead of being "corrected", but never offered,
+ * until the person has used one more than once.
+ *
  * Built from wordfreq (CC BY-SA 4.0); see assets/WORDLIST_LICENSE.txt.
  *
  * assets/ngrams.txt (tab-separated), counted from real conversations (see
@@ -49,9 +56,9 @@ import kotlin.math.pow
  *   T <w1 w2> <next> <count>        word triple
  */
 object WordPredictor {
-    // Only real words are ever predicted or suggested: the built-in dictionary,
-    // plus words the person has deliberately added. Typing a word that isn't in
-    // either never teaches the keyboard that word.
+    // Only real words are ever predicted or suggested: the everyday list, words
+    // the person has deliberately added, and words they already use. Typing
+    // something that isn't in any list never teaches the keyboard that word.
 
     /** Previous-word marker for "start of a message or sentence". */
     const val START = "<s>"
@@ -254,6 +261,9 @@ object WordPredictor {
      */
     private var rareZipf: Map<String, Float> = emptyMap()
 
+    /** assets/keep_words.txt: real but less common words and their Zipf values. */
+    private var keepZipf: Map<String, Float> = emptyMap()
+
     /** Words assets/removed_words.txt takes out of the lists (so a lookup can say why a word is missing). */
     private var removedWords: Set<String> = emptySet()
 
@@ -293,6 +303,8 @@ object WordPredictor {
         val app = context.applicationContext
         appContext = app
         loadAssetWords(app)
+        user.inDictionary = { rank.containsKey(it) }
+        user.inAnyList = { it == START || rank.containsKey(it) || keepZipf.containsKey(it) }
         user.load(app)
         applyForgetList(app)
         // Earlier versions also remembered words that aren't real words; forget those.
@@ -385,6 +397,13 @@ object WordPredictor {
         // Extra lists without frequencies, most common first.
         val extras = LinkedHashSet<String>()
         val source = HashMap<String, String>()
+        val keep = HashMap<String, Float>()
+        for (line in readList(context, "keep_words.txt")) {
+            val w = normalize(line.substringBefore('\t').trim())
+            if (!isLearnable(w) || w in removed || listed.containsKey(w)) continue
+            keep[w] = line.substringAfter('\t', "").trim().toFloatOrNull() ?: 2.5f
+        }
+        keepZipf = keep
         for (name in listOf("wordlist2.txt", "wordlist3.txt", "wordlist4.txt")) {
             for (line in readList(context, name)) {
                 val w = normalize(line.substringBefore('\t').trim())
@@ -480,7 +499,9 @@ object WordPredictor {
         if (current != null && indexVersion == user.vocabularyVersion) return current
         val merged = ArrayList<String>(staticWords.size)
         for (w in staticWords) if (!user.isBlocked(w)) merged.add(w)
-        for (w in user.addedWordList()) if (!rank.containsKey(w) || user.isBlocked(w)) merged.add(w)
+        val own = HashSet<String>(user.addedWordList())
+        for (w in user.wordsUsedAtLeast(UserLanguageModel.OFFER_AT)) if (isLearnedWord(w)) own.add(w)
+        for (w in own) if (!rank.containsKey(w) || user.isBlocked(w)) merged.add(w)
         val sorted = merged.toTypedArray()
         sorted.sort()
         var maxLen = 0
@@ -526,11 +547,26 @@ object WordPredictor {
     fun rareZipfOf(word: String): Double? {
         val w = normalize(word)
         if (user.isAdded(w) || w in curatedWords) return null
-        return rareZipf[w]?.toDouble()
+        rareZipf[w]?.let { return it.toDouble() }
+        // A less common word the person really uses is theirs; leave it alone.
+        if (user.unigramCount(w) >= UserLanguageModel.OFFER_AT) return null
+        return keepZipf[w]?.toDouble()
     }
 
-    /** A word that is always kept exactly as typed. */
-    fun isTrusted(word: String): Boolean = isKnown(word) && rareZipfOf(word) == null
+    /** An everyday dictionary word (or one already added), so there is no point adding it. */
+    fun isTrusted(word: String): Boolean {
+        val w = normalize(word)
+        if (user.isAdded(w)) return true
+        return rank.containsKey(w) && !user.isBlocked(w) && rareZipfOf(w) == null
+    }
+
+    /**
+     * A word the person was already using when the big list was trimmed (a
+     * name, slang), or a less common real word they've typed. Never a word
+     * on the junk list.
+     */
+    private fun isLearnedWord(w: String): Boolean =
+        user.unigramCount(w) > 0f && w !in removedWords && !user.isBlocked(w)
 
     /** General Zipf value of a dictionary word (log10 of uses per billion words), or null. */
     fun zipfOf(word: String): Double? {
@@ -539,10 +575,18 @@ object WordPredictor {
         return log10(f * freqScale) + 9.0
     }
 
-    /** A real word: in the built-in dictionary, or one the person added. */
+    /** A real word: in the word lists, one the person added, or one they already use. */
     fun isKnown(word: String): Boolean {
         val w = normalize(word)
-        return (rank.containsKey(w) && !user.isBlocked(w)) || user.isAdded(w)
+        if (user.isAdded(w)) return true
+        if (user.isBlocked(w)) return false
+        return rank.containsKey(w) || keepZipf.containsKey(w) || isLearnedWord(w)
+    }
+
+    /** Learned data in an imported file is taken back unless the word is junk or was removed. */
+    fun canRestore(word: String): Boolean {
+        val w = normalize(word)
+        return isLearnable(w) && w !in removedWords && !user.isBlocked(w)
     }
 
     /** Changes whenever the set of usable words does, so other caches know to refresh. */
@@ -554,13 +598,24 @@ object WordPredictor {
     fun addWord(word: String): Boolean {
         val w = normalize(word.trim())
         // A dictionary word the person took out just goes back in.
-        if (user.isBlocked(w) && rank.containsKey(w)) return unblockWord(w)
+        if (user.isBlocked(w) && (rank.containsKey(w) || keepZipf.containsKey(w))) return unblockWord(w)
         if (!isLearnable(w) || isTrusted(w)) return false
         return user.addWord(w)
     }
 
     /** Removes a word the person added. Built-in words can't be removed. */
-    fun removeWord(word: String): Boolean = user.removeWord(normalize(word.trim()))
+    fun removeWord(word: String): Boolean {
+        val w = normalize(word.trim())
+        if (!user.removeWord(w)) return false
+        forgetUnlisted(setOf(w))
+        return true
+    }
+
+    /** Words taken off the added list shouldn't live on through what was learned about them. */
+    private fun forgetUnlisted(words: Collection<String>) {
+        val gone = words.filter { !rank.containsKey(it) && !keepZipf.containsKey(it) && !user.isAdded(it) }.toSet()
+        if (gone.isNotEmpty()) user.forget(gone)
+    }
 
     /**
      * Takes any word out of the keyboard, built-in or added: it is never
@@ -570,7 +625,7 @@ object WordPredictor {
     fun blockWord(word: String): Boolean {
         val w = normalize(word.trim())
         if (w.isEmpty()) return false
-        if (!rank.containsKey(w) && !user.isAdded(w)) return false
+        if (!isKnown(w)) return false
         val changed = user.blockWord(w)
         if (changed) index = null
         return changed
@@ -631,7 +686,11 @@ object WordPredictor {
         }
         if (w in WORDS) sources.add("the built-in everyday list (in the app's code)")
         extraSource[w]?.let { sources.add("$it, a hand-picked list") }
+        if (keepZipf.containsKey(w)) {
+            sources.add("keep_words.txt, less common real words: left alone when typed, only suggested once you've used it a couple of times")
+        }
         if (user.isAdded(w)) sources.add("your added words")
+        else if (sources.isEmpty() && isLearnedWord(w)) sources.add("words you already use (learned from your typing)")
 
         val tables = ngrams
         var corpusAfter = emptyList<String>()
@@ -667,7 +726,11 @@ object WordPredictor {
 
     fun addedWords(): List<String> = user.addedWordList()
 
-    fun clearAddedWords() = user.clearAddedWords()
+    fun clearAddedWords() {
+        val old = user.addedWordList()
+        user.clearAddedWords()
+        forgetUnlisted(old)
+    }
 
     /**
      * assets/forget_words.txt: words to wipe from the person's own data (added
@@ -695,7 +758,8 @@ object WordPredictor {
     /** Could be one of the person's added words (a plain word the dictionary doesn't already trust). */
     fun canBeAdded(word: String): Boolean {
         val w = normalize(word)
-        return isLearnable(w) && !isTrusted(w)
+        // One that's already added still counts, or importing an export would drop it.
+        return isLearnable(w) && (user.isAdded(w) || !isTrusted(w))
     }
 
     fun learnedWordCounts(): Map<String, Float> = user.wordCounts()
@@ -708,8 +772,10 @@ object WordPredictor {
         words: Map<String, Float>?,
         pairs: Map<String, Map<String, Float>>?
     ) {
+        val old = user.addedWordList()
         if (added != null) user.replaceAddedWords(added)
         user.replaceCounts(words, pairs)
+        if (added != null) forgetUnlisted(old)
         index = null
     }
 
@@ -824,7 +890,12 @@ object WordPredictor {
     /** How common [word] is in general, before anything learned from the person. */
     private fun priorFrequency(word: String): Double {
         val freq = staticFreq
-        if (freq != null) return freq[word] ?: (if (user.isAdded(word)) addedWordFreq else 0.0)
+        if (freq != null) {
+            freq[word]?.let { return it }
+            if (user.isAdded(word)) return addedWordFreq
+            val z = keepZipf[word] ?: return 0.0
+            return 10.0.pow(z - 9.0) / freqScale
+        }
         val r: Int = rank[word] ?: (if (user.isAdded(word)) ADDED_WORD_RANK else return 0.0)
         return 1.0 / ((r + 1) * harmonic)
     }

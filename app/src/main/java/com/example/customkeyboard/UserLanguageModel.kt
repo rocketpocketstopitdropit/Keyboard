@@ -40,6 +40,10 @@ class UserLanguageModel {
     var dataVersion = 0
         private set
 
+    /** Set by [WordPredictor]: whether a word is in the everyday dictionary / in any built-in list. */
+    var inDictionary: (String) -> Boolean = { true }
+    var inAnyList: (String) -> Boolean = { true }
+
     private var file: File? = null
 
     fun load(context: Context) {
@@ -160,9 +164,19 @@ class UserLanguageModel {
         return found.sortedByDescending { it.second }.take(count).map { it.first }
     }
 
+    fun wordsUsedAtLeast(count: Float): List<String> =
+        unigrams.entries.filter { it.value >= count }.map { it.key }
+
+    /** A word outside the dictionary starts (or stops) being offered as its count passes [OFFER_AT]. */
+    private fun noteCount(word: String, before: Float, after: Float) {
+        if ((before >= OFFER_AT) != (after >= OFFER_AT) && !inDictionary(word)) vocabularyVersion++
+    }
+
     fun learn(previous: String, word: String, weight: Float) {
         dataVersion++
-        unigrams[word] = (unigrams[word] ?: 0f) + weight
+        val before = unigrams[word] ?: 0f
+        unigrams[word] = before + weight
+        noteCount(word, before, before + weight)
         unigramTotal += weight
         if (previous.isNotEmpty()) {
             val row = bigrams.getOrPut(previous) { HashMap() }
@@ -178,7 +192,11 @@ class UserLanguageModel {
         val c = unigrams[word]
         if (c != null) {
             val left = c - weight
-            if (left <= 0f) unigrams.remove(word) else unigrams[word] = left
+            // A word that's in no list would be forgotten for good at zero, so it keeps a trace.
+            if (left > 0f) unigrams[word] = left
+            else if (inAnyList(word)) unigrams.remove(word)
+            else unigrams[word] = MIN_KEEP
+            noteCount(word, c, left)
             unigramTotal = (unigramTotal - minOf(c, weight)).coerceAtLeast(0f)
         }
         val row = bigrams[previous]
@@ -222,6 +240,7 @@ class UserLanguageModel {
             bigrams.clear()
             for ((p, row) in pairs) if (row.isNotEmpty()) bigrams[p] = HashMap(row)
         }
+        vocabularyVersion++
         dataVersion++
         save()
     }
@@ -267,6 +286,7 @@ class UserLanguageModel {
         }
         if (changed) {
             unigramTotal = unigrams.values.sum()
+            vocabularyVersion++
             dataVersion++
             eventsSinceSave++
         }
@@ -276,6 +296,7 @@ class UserLanguageModel {
         unigrams.clear()
         bigrams.clear()
         unigramTotal = 0f
+        vocabularyVersion++
         dataVersion++
         val f = file ?: File(context.filesDir, FILE_NAME)
         writer.execute { try { f.delete() } catch (e: Exception) { } }
@@ -297,7 +318,10 @@ class UserLanguageModel {
         while (uIt.hasNext()) {
             val e = uIt.next()
             e.setValue(e.value * DECAY)
-            if (e.value < MIN_KEEP) uIt.remove()
+            if (e.value < MIN_KEEP) {
+                // Names and slang that are in no list stay known, just faintly.
+                if (inAnyList(e.key)) uIt.remove() else e.setValue(MIN_KEEP)
+            }
         }
         val rowIt = bigrams.entries.iterator()
         while (rowIt.hasNext()) {
@@ -312,7 +336,7 @@ class UserLanguageModel {
         }
         if (unigrams.size > MAX_UNIGRAMS) {
             val cutoff = unigrams.values.sorted()[unigrams.size - MAX_UNIGRAMS]
-            unigrams.entries.removeAll { it.value < cutoff }
+            unigrams.entries.removeAll { it.value < cutoff && inAnyList(it.key) }
         }
         val pairs = bigrams.values.sumOf { row -> row.size }
         if (pairs > MAX_BIGRAMS) {
@@ -324,6 +348,7 @@ class UserLanguageModel {
             bigrams.entries.removeAll { it.value.isEmpty() }
         }
         unigramTotal = unigrams.values.sum()
+        vocabularyVersion++
         dataVersion++
     }
 
@@ -353,6 +378,8 @@ class UserLanguageModel {
     }
 
     companion object {
+        /** Used more than once: a word outside the everyday dictionary may now be suggested. */
+        const val OFFER_AT = 1.5f
         private const val FILE_NAME = "learned_words.tsv"
         private const val DICT_PREFS = "user_dictionary"
         private const val DICT_KEY = "words"
