@@ -89,6 +89,12 @@ class MyKeyboardIME : InputMethodService() {
      * and are never added to the dictionary.
      */
     private val keepAsTyped = HashSet<String>()
+
+    /** A word just learned from typing: the context it followed, the word, and its weight. */
+    private class Learned(val previous: String, val word: String, val weight: Float)
+
+    /** The latest words learned in this text box, newest last, so going back to fix one takes it back out. */
+    private val recentlyLearned = ArrayList<Learned>()
     /** Recent automatic changes, corrected word -> what was typed, so editing one back counts as undoing it. */
     private val recentFixes = LinkedHashMap<String, String>()
     private var enterHoldRunnable: Runnable? = null
@@ -1563,6 +1569,7 @@ class MyKeyboardIME : InputMethodService() {
                     // Backing into a word the keyboard changed means the change was
                     // wrong: what was originally typed is left alone from now on.
                     recentFixes[currentWord.toString().lowercase()]?.let { keepAsTyped.add(it) }
+                    if (currentWord.isNotEmpty()) unlearnReopened(currentWord.toString())
                 }
             }
             updatePrediction()
@@ -1838,7 +1845,7 @@ class MyKeyboardIME : InputMethodService() {
         pendingCorrection = null
         keepAsTyped.add(WordPredictor.normalize(original))
         recentFixes.remove(corrected.lowercase())
-        if (learningAllowed) WordPredictor.unlearn(pendingCorrectionPrev, corrected)
+        unlearnReopened(corrected)
         clearAutoSpace()
         spaceAfterWord = false
         lastWasSpace = false
@@ -2105,6 +2112,19 @@ class MyKeyboardIME : InputMethodService() {
     private fun atSentenceStart(ic: InputConnection): Boolean = readTextState(ic)?.sentenceStart ?: false
 
     /**
+     * Backspacing into [word] means it may be about to change, so what was just
+     * learned from it is taken back. It's learned again, in its final form,
+     * when it's finished; a typo that gets fixed by hand is never kept.
+     */
+    private fun unlearnReopened(word: String) {
+        val last = recentlyLearned.lastOrNull() ?: return
+        if (last.word != WordPredictor.normalize(word.trimEnd('\'', '\u2019'))) return
+        recentlyLearned.removeAt(recentlyLearned.size - 1)
+        WordPredictor.unlearn(last.previous, last.word, last.weight)
+        scheduleFlush()
+    }
+
+    /**
      * The word just ended: learn it (after the previous word), add it to the
      * context (the last two words, which the predictor uses), and start a
      * fresh current word.
@@ -2114,6 +2134,8 @@ class MyKeyboardIME : InputMethodService() {
         if (bare.isNotEmpty()) {
             if (learningAllowed) {
                 WordPredictor.learn(previousWord, bare, weight)
+                recentlyLearned.add(Learned(previousWord, WordPredictor.normalize(bare), weight))
+                if (recentlyLearned.size > 50) recentlyLearned.removeAt(0)
                 scheduleFlush()
             }
             previousWord = WordPredictor.pushContext(previousWord, bare)
@@ -2182,7 +2204,7 @@ class MyKeyboardIME : InputMethodService() {
      * The best guess goes in the middle, with the part you haven't typed yet
      * dimmed; a flick up on the space bar accepts it. If the word being typed
      * isn't a real word, it also appears on the left in quotes: tapping that
-     * keeps it as typed and adds it to your own words.
+     * keeps it as typed, without saving it to your own words.
      */
     private fun updateSuggestions() {
         if (gifMode || wordMode) return
@@ -2247,7 +2269,7 @@ class MyKeyboardIME : InputMethodService() {
         val typed = currentWord.toString()
         if (typed.isEmpty() || text.isEmpty()) return
 
-        // The quoted word on the left means "keep what I typed, and add it to my words".
+        // The quoted word means "keep what I typed". It isn't added to the person's words.
         val isLiteral = text.length >= 3 && text.first() == '"' && text.last() == '"'
         val word = if (isLiteral) text.substring(1, text.length - 1) else text
 
@@ -2267,9 +2289,8 @@ class MyKeyboardIME : InputMethodService() {
         } else {
             ic.commitText(" ", 1)
         }
-        if (isLiteral && WordPredictor.addWord(word)) {
-            Toast.makeText(this, "Added \"" + word + "\" to your words.", Toast.LENGTH_SHORT).show()
-        }
+        // Kept as typed, but never saved: words are only added in settings.
+        if (isLiteral) keepAsTyped.add(WordPredictor.normalize(word))
         // Backspace right after (or the ↶ suggestion) undoes the swap, just like an autocorrection.
         if (word != typed) {
             rememberFix(typed, word, " ")
@@ -2354,6 +2375,7 @@ class MyKeyboardIME : InputMethodService() {
         exitGifMode()
         exitWordMode()
         currentWord.clear()
+        recentlyLearned.clear()
         pendingCorrection = null
         pendingCorrectionTail = " "
         autocorrectSuppressedWord = null

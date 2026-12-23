@@ -7,6 +7,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
+import android.net.Uri
 import android.os.Bundle
 import android.text.InputType
 import android.util.TypedValue
@@ -274,24 +275,28 @@ class KeyEditorActivity : Activity() {
 
         takeOutButton.setOnClickListener {
             val w = lookupInput.text.toString().trim()
-            if (WordPredictor.blockWord(w)) {
-                Toast.makeText(this, "Removed \"$w\". It won't be suggested again.", Toast.LENGTH_SHORT).show()
+            confirm("Remove \"$w\" from the keyboard? What it learned about that word is deleted too.") {
+                if (WordPredictor.blockWord(w)) {
+                    Toast.makeText(this, "Removed \"$w\". It won't be suggested again.", Toast.LENGTH_SHORT).show()
+                }
+                refreshLookup()
+                refreshBlockedList()
+                refreshWordsListLater?.invoke()
             }
-            refreshLookup()
-            refreshBlockedList()
-            refreshWordsListLater?.invoke()
         }
         putBackButton.setOnClickListener {
             val w = lookupInput.text.toString().trim()
-            val ok = WordPredictor.addWord(w)
-            Toast.makeText(
-                this,
-                if (ok) "\"$w\" is back in the keyboard." else "Couldn't add that word.",
-                Toast.LENGTH_SHORT
-            ).show()
-            refreshLookup()
-            refreshBlockedList()
-            refreshWordsListLater?.invoke()
+            confirm("Save \"$w\" to the keyboard?") {
+                val ok = WordPredictor.addWord(w)
+                Toast.makeText(
+                    this,
+                    if (ok) "\"$w\" is in the keyboard." else "Couldn't add that word.",
+                    Toast.LENGTH_SHORT
+                ).show()
+                refreshLookup()
+                refreshBlockedList()
+                refreshWordsListLater?.invoke()
+            }
         }
         lookupInput.doAfterTextChanged { refreshLookup() }
         controls.addView(lookupInput)
@@ -326,35 +331,41 @@ class KeyEditorActivity : Activity() {
             text = "Add"
             setOnClickListener {
                 val w = wordInput.text.toString().trim()
-                val message = when {
-                    w.isEmpty() -> "Type a word first."
-                    WordPredictor.addWord(w) -> "Added to your words."
-                    else -> "Already a known word, or not a plain word."
+                if (w.isEmpty()) {
+                    Toast.makeText(this@KeyEditorActivity, "Type a word first.", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
                 }
-                Toast.makeText(this@KeyEditorActivity, message, Toast.LENGTH_SHORT).show()
-                wordInput.setText("")
-                refreshWordsList()
+                confirm("Save \"$w\" to your words?") {
+                    val message = if (WordPredictor.addWord(w)) "Added to your words." else "Already a known word, or not a plain word."
+                    Toast.makeText(this@KeyEditorActivity, message, Toast.LENGTH_SHORT).show()
+                    wordInput.setText("")
+                    refreshWordsList()
+                }
             }
         }, LinearLayout.LayoutParams(0, wrapContent, 1f))
         wordButtons.addView(Button(this).apply {
             text = "Remove"
             setOnClickListener {
                 val w = wordInput.text.toString().trim()
-                val message = when {
-                    w.isEmpty() -> "Type a word first."
-                    WordPredictor.removeWord(w) -> "Removed."
-                    else -> "That isn't one of your added words."
+                if (w.isEmpty()) {
+                    Toast.makeText(this@KeyEditorActivity, "Type a word first.", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
                 }
-                Toast.makeText(this@KeyEditorActivity, message, Toast.LENGTH_SHORT).show()
-                wordInput.setText("")
-                refreshWordsList()
+                confirm("Remove \"$w\" from your words?") {
+                    val message = if (WordPredictor.removeWord(w)) "Removed." else "That isn't one of your added words."
+                    Toast.makeText(this@KeyEditorActivity, message, Toast.LENGTH_SHORT).show()
+                    wordInput.setText("")
+                    refreshWordsList()
+                }
             }
         }, LinearLayout.LayoutParams(0, wrapContent, 1f))
         wordButtons.addView(Button(this).apply {
             text = "Clear all"
             setOnClickListener {
-                WordPredictor.clearAddedWords()
-                refreshWordsList()
+                confirm("Delete all ${WordPredictor.addedWords().size} of your added words? This can't be undone.") {
+                    WordPredictor.clearAddedWords()
+                    refreshWordsList()
+                }
             }
         }, LinearLayout.LayoutParams(0, wrapContent, 1f))
         controls.addView(wordButtons)
@@ -364,8 +375,10 @@ class KeyEditorActivity : Activity() {
         controls.addView(Button(this).apply {
             text = "Clear learned words"
             setOnClickListener {
-                WordPredictor.clearLearned(this@KeyEditorActivity)
-                Toast.makeText(this@KeyEditorActivity, "Learned words cleared", Toast.LENGTH_SHORT).show()
+                confirm("Delete everything the keyboard has learned from your typing? This can't be undone.") {
+                    WordPredictor.clearLearned(this@KeyEditorActivity)
+                    Toast.makeText(this@KeyEditorActivity, "Learned words cleared", Toast.LENGTH_SHORT).show()
+                }
             }
         })
         controls.addView(Button(this).apply {
@@ -376,7 +389,9 @@ class KeyEditorActivity : Activity() {
                     type = "text/plain"
                     putExtra(Intent.EXTRA_TITLE, "keyboard-words.txt")
                 }
-                startActivityForResult(intent, REQUEST_EXPORT_WORDS)
+                confirm("Export your words to a file?") {
+                    startActivityForResult(intent, REQUEST_EXPORT_WORDS)
+                }
             }
         })
         controls.addView(Button(this).apply {
@@ -404,15 +419,17 @@ class KeyEditorActivity : Activity() {
         controls.addView(Button(this).apply {
             text = "Copy settings backup"
             setOnClickListener {
-                val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                clipboard.setPrimaryClip(
-                    ClipData.newPlainText("Keyboard settings", SettingsBackup.export(this@KeyEditorActivity))
-                )
-                Toast.makeText(
-                    this@KeyEditorActivity,
-                    "Copied. Paste it into a note to keep it safe.",
-                    Toast.LENGTH_LONG
-                ).show()
+                confirm("Copy your settings to the clipboard? It replaces what's copied there now.") {
+                    val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    clipboard.setPrimaryClip(
+                        ClipData.newPlainText("Keyboard settings", SettingsBackup.export(this@KeyEditorActivity))
+                    )
+                    Toast.makeText(
+                        this@KeyEditorActivity,
+                        "Copied. Paste it into a note to keep it safe.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
             }
         })
         controls.addView(Button(this).apply {
@@ -428,17 +445,19 @@ class KeyEditorActivity : Activity() {
                 if (text.isNullOrBlank()) {
                     Toast.makeText(this@KeyEditorActivity, "Nothing on the clipboard.", Toast.LENGTH_SHORT).show()
                 } else {
-                    try {
-                        val count = SettingsBackup.restore(this@KeyEditorActivity, text)
-                        WordPredictor.reloadUserWords()
-                        Toast.makeText(this@KeyEditorActivity, "Restored $count settings.", Toast.LENGTH_SHORT).show()
-                        recreate()
-                    } catch (e: Exception) {
-                        Toast.makeText(
-                            this@KeyEditorActivity,
-                            "That isn't a keyboard settings backup.",
-                            Toast.LENGTH_LONG
-                        ).show()
+                    confirm("Replace your current settings and added words with the backup on the clipboard?") {
+                        try {
+                            val count = SettingsBackup.restore(this@KeyEditorActivity, text)
+                            WordPredictor.reloadUserWords()
+                            Toast.makeText(this@KeyEditorActivity, "Restored $count settings.", Toast.LENGTH_SHORT).show()
+                            recreate()
+                        } catch (e: Exception) {
+                            Toast.makeText(
+                                this@KeyEditorActivity,
+                                "That isn't a keyboard settings backup.",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
                     }
                 }
             }
@@ -489,38 +508,53 @@ class KeyEditorActivity : Activity() {
             } catch (e: Exception) {
                 Toast.makeText(this, "Export failed: ${e.message}", Toast.LENGTH_LONG).show()
             }
-            REQUEST_IMPORT_WORDS -> {
-                val result = try {
-                    val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                        ?: throw Exception("couldn't open the file")
-                    if (bytes.size > 5_000_000) throw Exception("that file is too big")
-                    WordListFile.import(String(bytes, Charsets.UTF_8))
-                } catch (e: Exception) {
-                    AlertDialog.Builder(this)
-                        .setTitle("Import failed")
-                        .setMessage(e.message ?: "That file couldn't be read.")
-                        .setPositiveButton("OK", null)
-                        .show()
-                    return
-                }
-                val lines = ArrayList<String>()
-                result.added?.let { lines.add("Added words: $it") }
-                result.words?.let { lines.add("Learned words: $it") }
-                result.pairs?.let { lines.add("Word pairs: $it") }
-                if (result.skipped.isNotEmpty()) {
-                    lines.add("")
-                    lines.add("Skipped ${result.skipped.size} line(s):")
-                    lines.addAll(result.skipped.take(15))
-                    if (result.skipped.size > 15) lines.add("…and ${result.skipped.size - 15} more")
-                }
-                AlertDialog.Builder(this)
-                    .setTitle("Words imported")
-                    .setMessage(lines.joinToString("\n"))
-                    .setPositiveButton("OK") { _, _ -> recreate() }
-                    .setOnCancelListener { recreate() }
-                    .show()
-            }
+            // Asked after the file is picked, right before anything is replaced.
+            REQUEST_IMPORT_WORDS -> confirm(
+                "Import this file? Each section in it replaces what's on the phone now. This can't be undone."
+            ) { importWords(uri) }
         }
+    }
+
+    private fun importWords(uri: Uri) {
+        val result = try {
+            val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                ?: throw Exception("couldn't open the file")
+            if (bytes.size > 5_000_000) throw Exception("that file is too big")
+            WordListFile.import(String(bytes, Charsets.UTF_8))
+        } catch (e: Exception) {
+            AlertDialog.Builder(this)
+                .setTitle("Import failed")
+                .setMessage(e.message ?: "That file couldn't be read.")
+                .setPositiveButton("OK", null)
+                .show()
+            return
+        }
+        val lines = ArrayList<String>()
+        result.added?.let { lines.add("Added words: $it") }
+        result.words?.let { lines.add("Learned words: $it") }
+        result.pairs?.let { lines.add("Word pairs: $it") }
+        if (result.skipped.isNotEmpty()) {
+            lines.add("")
+            lines.add("Skipped ${result.skipped.size} line(s):")
+            lines.addAll(result.skipped.take(15))
+            if (result.skipped.size > 15) lines.add("…and ${result.skipped.size - 15} more")
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Words imported")
+            .setMessage(lines.joinToString("\n"))
+            .setPositiveButton("OK") { _, _ -> recreate() }
+            .setOnCancelListener { recreate() }
+            .show()
+    }
+
+    /** Asks "Are you sure?" and runs [action] only on Yes. */
+    private fun confirm(message: String, action: () -> Unit) {
+        AlertDialog.Builder(this)
+            .setTitle("Are you sure?")
+            .setMessage(message)
+            .setPositiveButton("Yes") { _, _ -> action() }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private fun rebuildPreview() {
@@ -594,10 +628,17 @@ class KeyEditorActivity : Activity() {
             sliderRow("Key height override", 24, 90, customHeightValue, "dp") { customHeightValue = it }
         )
 
-        AlertDialog.Builder(this)
+        val dialog = AlertDialog.Builder(this)
             .setTitle("Edit key")
             .setView(ScrollView(this).apply { addView(container) })
-            .setPositiveButton("Save") { _, _ ->
+            .setPositiveButton("Save", null)
+            .setNeutralButton("Reset to default", null)
+            .setNegativeButton("Cancel", null)
+            .show()
+        // Set here rather than above so the editor stays open behind the
+        // prompt, and Cancel goes back to it with nothing lost.
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            confirm("Save the changes to this key?") {
                 val newLabel = labelField.text.toString().ifBlank { current.label }
                 val override = KeyOverride(
                     label = newLabel,
@@ -610,13 +651,16 @@ class KeyEditorActivity : Activity() {
                 )
                 KeyLayoutStore.setOverride(this, row, col, override)
                 rebuildPreview()
+                dialog.dismiss()
             }
-            .setNeutralButton("Reset to default") { _, _ ->
+        }
+        dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+            confirm("Reset this key to its default? Your changes to it are deleted.") {
                 KeyLayoutStore.clearOverride(this, row, col)
                 rebuildPreview()
+                dialog.dismiss()
             }
-            .setNegativeButton("Cancel", null)
-            .show()
+        }
     }
 
     private fun sliderRow(
