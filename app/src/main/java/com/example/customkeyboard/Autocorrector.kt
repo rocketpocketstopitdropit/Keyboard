@@ -441,7 +441,7 @@ object Autocorrector {
             ) {
                 steps.add("${a[i - 2]}${a[i - 1]} swapped")
                 i -= 2; j -= 2
-            } else if (j > 0 && near(here, d[i][j - 1] + missingCost(b, j - 1))) {
+            } else if (j > 0 && (i == 0 || near(here, d[i][j - 1] + missingCost(b, j - 1)))) {
                 steps.add("missing ${b[j - 1]}")
                 j--
             } else {
