@@ -48,7 +48,14 @@ import kotlin.math.abs
 // How the touch model weighs where a finger landed against what the word model expects next.
 private const val TOUCH_SIGMA = 0.4
 private const val MAX_TOUCH_D2 = 1.0
-private const val PRIOR_FLOOR = 0.02
+/**
+ * How unlikely a next letter can count as (1 in 1000). Letters that all but
+ * never come next are pushed away from this much harder than merely uncommon
+ * ones; it used to stop at 1 in 50, which treated both the same.
+ */
+private const val PRIOR_FLOOR = 0.001
+/** This close to the middle of a key (in key widths), the key is typed whatever the model expects. */
+private const val KEY_CORE = 0.25
 
 class MyKeyboardIME : InputMethodService() {
 
@@ -1003,6 +1010,11 @@ class MyKeyboardIME : InputMethodService() {
         }
         val startsWithMark = text[0] in ".,!?;:"
         val needsSpace = !startsWithMark && (state?.prevChar?.let { !it.isWhitespace() } ?: false)
+        // Dictation shows which words this person puts together, with no finger slips in it.
+        if (learningAllowed) {
+            WordPredictor.learnText(state?.context ?: "", text)
+            scheduleFlush()
+        }
         if (startsWithMark && state?.prevChar == ' ') ic.deleteSurroundingText(1, 0)
         ic.commitText((if (needsSpace) " " else "") + text + (if (text.endsWith("\n")) "" else " "), 1)
         clearAutoSpace()
@@ -1396,15 +1408,25 @@ class MyKeyboardIME : InputMethodService() {
 
     /**
      * Picks a letter key from where the finger landed AND which letter the word
-     * model expects next. The finger counts for most: the centre of any key
-     * always types that key. Only near the line between two keys does the
-     * expected letter tip the choice, and the strength setting says how much.
+     * model expects next, going by the words so far and the person's own
+     * habits. The centre of any key always types that key. Away from it, a
+     * likely letter pulls the touch in and one that hardly ever comes next
+     * loses out; the strength setting says how much.
      */
     private fun chooseLetterKey(
         x: Int, y: Int, hit: KeyView?, letterPrior: Map<Char, Double>, letterPriorMax: Double
     ): KeyView? {
         val strength = predictionStrength
         if (hit != null && (strength <= 0 || letterPriorMax <= 0.0)) return hit
+        // A touch near the middle of a key is deliberate, however odd the letter (names, slang).
+        if (hit != null) {
+            val own = letterRects.firstOrNull { it.key === hit }
+            if (own != null && own.rect.width() > 0 && own.rect.height() > 0) {
+                val dx = (x - own.rect.exactCenterX()) / own.rect.width()
+                val dy = (y - own.rect.exactCenterY()) / own.rect.height()
+                if (dx * dx + dy * dy < KEY_CORE * KEY_CORE) return hit
+            }
+        }
         val weight = 0.7 * strength / 100.0
         var bestKey: KeyView? = null
         var bestScore = -Double.MAX_VALUE

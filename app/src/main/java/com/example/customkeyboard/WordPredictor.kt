@@ -1006,6 +1006,23 @@ object WordPredictor {
         user.learn(contextWord(previous), w, weight)
     }
 
+    /** Learns every word, and which followed which, from a stretch of finished text after [context]. */
+    fun learnText(context: String, text: String) {
+        var previous = context
+        for (m in TEXT_PART.findAll(text)) {
+            val part = m.value
+            if (part[0].isLetter()) {
+                learn(previous, part)
+                previous = pushContext(previous, part)
+            } else {
+                previous = START
+            }
+        }
+    }
+
+    /** A word, or a mark or line break that ends a sentence. */
+    private val TEXT_PART = Regex("\\p{L}+(?:['\u2019]\\p{L}+)*|[.!?\n]")
+
     fun unlearn(previous: String, word: String, weight: Float = 1f) {
         val w = normalize(word)
         if (!isLearnable(w) || !isKnown(w)) return

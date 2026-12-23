@@ -330,8 +330,8 @@ class UserLanguageModel {
             val cellIt = row.entries.iterator()
             while (cellIt.hasNext()) {
                 val e = cellIt.next()
-                e.setValue(e.value * DECAY)
-                if (e.value < MIN_KEEP) cellIt.remove()
+                e.setValue(e.value * PAIR_DECAY)
+                if (e.value < MIN_KEEP_PAIR) cellIt.remove()
             }
             if (row.isEmpty()) rowIt.remove()
         }
@@ -388,8 +388,11 @@ class UserLanguageModel {
         private const val MAINTENANCE_EVERY = 400
         private const val DECAY = 0.96f
         private const val MIN_KEEP = 0.4f
+        /** Which word follows which is remembered about three times as long: one use lasts ~28,000 words. */
+        private const val PAIR_DECAY = 0.98f
+        private const val MIN_KEEP_PAIR = 0.25f
         private const val MAX_UNIGRAMS = 4000
-        private const val MAX_BIGRAMS = 9000
+        private const val MAX_BIGRAMS = 20000
         private val writer = Executors.newSingleThreadExecutor()
     }
 }
