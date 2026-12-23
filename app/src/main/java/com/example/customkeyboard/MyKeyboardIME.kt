@@ -198,6 +198,8 @@ class MyKeyboardIME : InputMethodService() {
 
     override fun onDestroy() {
         super.onDestroy()
+        uiHandler.removeCallbacks(learnRunnable)
+        learnWaiting()
         clipboardManager.removePrimaryClipChangedListener(clipListener)
         voiceTyper?.destroy()
     }
@@ -2009,7 +2011,7 @@ class MyKeyboardIME : InputMethodService() {
     private class TextState(
         /** Letters (and inner apostrophes) between the last space or punctuation and the cursor. */
         val word: String,
-        /** Up to two words before it, oldest first, in the form the predictor wants. */
+        /** The sentence before it, oldest word first, in the form the predictor wants. */
         val context: String,
         /** The character right before the cursor, or null at the start of the field. */
         val prevChar: Char?,
@@ -2034,11 +2036,11 @@ class MyKeyboardIME : InputMethodService() {
         while (wordStart < before.length && isApostrophe(before[wordStart])) wordStart++
         val word = before.substring(wordStart)
 
-        // Walk back over the two words before it, stopping at a sentence end.
-        val words = ArrayList<String>(2)
+        // Walk back over the words before it, stopping at a sentence end.
+        val words = ArrayList<String>()
         var i = start
         var hitSentenceStart = false
-        while (i > 0 && words.size < 2) {
+        while (i > 0 && words.size < WordPredictor.MAX_CONTEXT) {
             val c = before[i - 1]
             if (c == '.' || c == '!' || c == '?' || c == '\n') {
                 hitSentenceStart = true
@@ -2047,6 +2049,8 @@ class MyKeyboardIME : InputMethodService() {
             if (isWordChar(c)) {
                 var j = i
                 while (j > 0 && isWordChar(before[j - 1])) j--
+                // Cut off by the edge of what was read: not a whole word.
+                if (j == 0 && !reachesFieldStart && words.size >= 2) break
                 val w = before.substring(j, i).trim('\'', '\u2019')
                 if (w.isNotEmpty()) words.add(0, WordPredictor.normalize(w))
                 i = j
@@ -2056,8 +2060,10 @@ class MyKeyboardIME : InputMethodService() {
         }
         if (i == 0 && reachesFieldStart) hitSentenceStart = true
         val context = when {
-            words.size >= 2 -> words[0] + " " + words[1]
-            words.size == 1 -> if (hitSentenceStart) WordPredictor.START + " " + words[0] else words[0]
+            words.isNotEmpty() -> {
+                if (hitSentenceStart) words.add(0, WordPredictor.START)
+                words.takeLast(WordPredictor.MAX_CONTEXT).joinToString(" ")
+            }
             hitSentenceStart -> WordPredictor.START
             else -> ""
         }
@@ -2113,14 +2119,22 @@ class MyKeyboardIME : InputMethodService() {
         return changed
     }
 
-    /** After a pause: if the cursor moved or the text changed underneath, re-read the word. */
     // ---------- Learning from finished messages ----------
 
     /** What's in the text box, as of the last pause; learned from once it's sent or left. */
     private var draft = ""
     /** What was already in the box when it was opened: not something just written. */
     private var draftStart: String? = null
-    private val learnedSentences = LinkedHashSet<Int>()
+    /** Finished sentences waiting for the keyboard to close; nothing is worked out while it's in use. */
+    private val toLearn = ArrayList<String>()
+    private val learnRunnable = Runnable { learnWaiting() }
+
+    private fun learnWaiting() {
+        if (toLearn.isEmpty()) return
+        for (sentence in toLearn) WordPredictor.learnFinished(sentence)
+        toLearn.clear()
+        WordPredictor.flush()
+    }
 
     private fun watchDraft(ic: InputConnection, state: TextState) {
         if (!learningAllowed) return
@@ -2132,6 +2146,11 @@ class MyKeyboardIME : InputMethodService() {
             return
         }
         val text = (ic.getTextBeforeCursor(DRAFT_CHARS, 0)?.toString() ?: "") + after
+        if (draft.length > 8 && text.length < draft.length / 2 && !draft.startsWith(text.take(8))) {
+            // Sent, and the next message already begun.
+            draftDone()
+            draftStart = ""
+        }
         if (draftStart == null) draftStart = text
         draft = text
     }
@@ -2142,16 +2161,15 @@ class MyKeyboardIME : InputMethodService() {
         draft = ""
         draftStart = null
         if (!learningAllowed || text.isEmpty()) return
-        // Each sentence once, however often the box is left and opened again.
         for (part in text.split('.', '!', '?', '\n')) {
             val sentence = part.trim()
-            if (sentence.count { it == ' ' } < 2 || before.contains(sentence)) continue
-            if (!learnedSentences.add(sentence.hashCode())) continue
-            WordPredictor.learnFinished(sentence)
+            // Text that was there when the box opened was already learned, or isn't this person's.
+            if (' ' !in sentence || before.contains(sentence)) continue
+            if (toLearn.size < 500) toLearn.add(sentence)
         }
-        while (learnedSentences.size > 300) learnedSentences.remove(learnedSentences.first())
     }
 
+    /** After a pause: if the cursor moved or the text changed underneath, re-read the word. */
     private fun resyncFromText() {
         if (gifMode || wordMode || selStart != selEnd) return
         val waited = SystemClock.uptimeMillis() - lastKeyTime
@@ -2446,6 +2464,7 @@ class MyKeyboardIME : InputMethodService() {
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
+        uiHandler.removeCallbacks(learnRunnable)
         exitGifMode()
         exitWordMode()
         val wordBefore = if (restarting) currentWord.toString() else ""
@@ -2518,6 +2537,8 @@ class MyKeyboardIME : InputMethodService() {
         uiHandler.removeCallbacks(resyncRunnable)
         stopListening()
         draftDone()
+        uiHandler.removeCallbacks(learnRunnable)
+        uiHandler.postDelayed(learnRunnable, LEARN_DELAY_MS)
         WordPredictor.flush()
         TouchProfiles.save(this)
     }
@@ -2547,11 +2568,13 @@ class MyKeyboardIME : InputMethodService() {
 
     private companion object {
         /** How much text before the cursor is read to find the current word and the two before it. */
-        const val CONTEXT_CHARS = 100
+        const val CONTEXT_CHARS = 200
         /** Quiet time after typing before the word is re-read from the text. */
         const val RESYNC_DELAY_MS = 300L
         /** How much of a message is looked at, each side of the cursor. */
         const val DRAFT_CHARS = 1500
+        /** How long after the keyboard closes finished messages are gone over. */
+        const val LEARN_DELAY_MS = 1500L
         /** Holding the new-line key this long presses the traditional Enter (search, send, go). */
         const val ENTER_HOLD_MS = 600L
         /** Starts the suggestion that puts back what was typed before an autocorrection. */

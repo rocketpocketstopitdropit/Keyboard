@@ -18,6 +18,10 @@ object TouchModel {
     private const val MAX_D2 = 1.1
     /** Keys whose middles are closer than this (squared) are neighbours. */
     private const val NEIGHBOUR_D2 = 1.4
+    /** Under this share of the predicted letter's chance, a neighbour gives up its near half. */
+    private const val UNLIKELY = 0.05
+    /** The furthest the predicted letter reaches, in key widths from its middle. */
+    private const val MAX_REACH = 1.14
     /** How unlikely a possible-but-rare next letter can count as. */
     private const val FLOOR = 0.001
     /** This close to the middle, a key is typed however unlikely its letter, as long as some word has it there. */
@@ -58,6 +62,17 @@ object TouchModel {
                 val dx = (near.cx - keys[i].cx) / near.w
                 val dy = (near.cy - keys[i].cy) / near.h
                 return if (dx * dx + dy * dy < NEIGHBOUR_D2) i else nearest
+            }
+        }
+
+        // The predicted letter reaches to about the middle of every key around it,
+        // except a key whose own letter is a real possibility here.
+        if (typed >= 1) {
+            val top = prior.maxByOrNull { it.value }
+            val i = if (top == null) -1 else keys.indexOfFirst { it.letter == top.key }
+            if (i >= 0 && (prior[near.letter] ?: 0.0) < most * UNLIKELY) {
+                val reach = (0.5 + strength / 100.0).coerceAtMost(MAX_REACH)
+                if (i == nearest || d2(keys[i], x, y, profile) < reach * reach) return i
             }
         }
 

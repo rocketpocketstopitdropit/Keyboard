@@ -423,15 +423,19 @@ object WordPredictor {
     fun normalize(word: String): String = word.lowercase().replace('’', '\'')
 
     /**
-     * The context after [word] is typed following [context]: the last two
-     * words, oldest first. Keep passing the result back in as "previous".
+     * The context after [word] is typed following [context]: the sentence so
+     * far, oldest word first (at most [MAX_CONTEXT] words). Keep passing the
+     * result back in as "previous".
      */
     fun pushContext(context: String, word: String): String {
         val w = normalize(word).trim()
         if (w.isEmpty()) return context
-        val last = lastWord(context)
-        return if (last.isEmpty()) w else "$last $w"
+        val before = normalize(context).trim()
+        if (before.isEmpty()) return w
+        return "$before $w".split(' ').takeLast(MAX_CONTEXT).joinToString(" ")
     }
+
+    const val MAX_CONTEXT = 16
 
     /** The most recent word of a context ("how are" -> "are"). */
     private fun lastWord(context: String): String =
@@ -750,6 +754,8 @@ object WordPredictor {
 
     // ---------- probability ----------
 
+    private class Own(val row: Map<String, Float>, val total: Double, val weight: Double)
+
     private class PredictionContext(
         val curated: Map<String, Double>,
         /** Corpus counts of what followed the last word, and their total. */
@@ -767,10 +773,8 @@ object WordPredictor {
         val lambda3: Double,
         val alpha: Double,
         val userTotal: Double,
-        /** What this person says after exactly these two words, and how far to trust it. */
-        val ownTriples: Map<String, Float>?,
-        val ownTotal: Double,
-        val ownWeight: Double
+        /** What this person says after the last two words, the last three, and so on as far back as it's known. */
+        val own: List<Own>
     )
 
     private var cachedPrev: String? = null
@@ -841,12 +845,17 @@ object WordPredictor {
         val total = user.unigramTotal().toDouble()
         val alpha = if (total > 0.0) minOf(MAX_USER_UNIGRAM_WEIGHT, total / (total + UNIGRAM_TRUST_SCALE)) else 0.0
 
-        val own = if (p2.isEmpty() || p1.isEmpty()) null else user.trigramRow(tripleKey)
-        val ownTotal = own?.values?.sum()?.toDouble() ?: 0.0
+        val own = ArrayList<Own>()
+        val said = normalize(previous).trim().split(' ')
+        for (depth in 2..said.size) {
+            val row = user.sequenceRow(said.subList(said.size - depth, said.size).joinToString(" ")) ?: break
+            val sum = row.values.sum().toDouble()
+            val scale = if (depth == 2) OWN_PAIR_SCALE else OWN_LONG_SCALE
+            val most = if (depth == 2) MAX_OWN_PAIR else MAX_OWN_LONG
+            if (sum > 0.0) own.add(Own(row, sum, most * sum / (sum + scale)))
+        }
         return PredictionContext(
-            ownTriples = own,
-            ownTotal = ownTotal,
-            ownWeight = MAX_OWN_TRIPLE * ownTotal / (ownTotal + OWN_TRIPLE_SCALE),
+            own = own,
             curated = curated,
             pairRow = pairRow,
             pairTotal = pairInfo?.get(0)?.toDouble() ?: 0.0,
@@ -904,9 +913,7 @@ object WordPredictor {
             val triple = (ctx.tripleRow[word] ?: 0f) / ctx.tripleTotal
             p = ctx.lambda3 * triple + (1.0 - ctx.lambda3) * p
         }
-        if (ctx.ownTriples != null && ctx.ownTotal > 0.0) {
-            p = ctx.ownWeight * (ctx.ownTriples[word] ?: 0f) / ctx.ownTotal + (1.0 - ctx.ownWeight) * p
-        }
+        for (o in ctx.own) p = o.weight * (o.row[word] ?: 0f) / o.total + (1.0 - o.weight) * p
         return p + FLOOR
     }
 
@@ -1021,8 +1028,10 @@ object WordPredictor {
         user.learn(contextWord(previous), w, weight)
     }
 
-    private const val MAX_OWN_TRIPLE = 0.3
-    private const val OWN_TRIPLE_SCALE = 20.0
+    private const val MAX_OWN_PAIR = 0.3
+    private const val OWN_PAIR_SCALE = 20.0
+    private const val MAX_OWN_LONG = 0.8
+    private const val OWN_LONG_SCALE = 2.0
 
     /** Whether a longer listed word starts with [letters]. */
     fun startsAWord(letters: String): Boolean =
@@ -1032,29 +1041,28 @@ object WordPredictor {
     fun isListed(word: String): Boolean = rank.containsKey(word) && !user.isBlocked(word) || user.isAdded(word)
 
     /**
-     * Goes over a finished message and learns which word followed each two
-     * words in it. Pairs were already counted as they were typed; this needs
-     * the final text, after any fixing. The message itself isn't kept.
+     * Goes over a finished message and learns what followed what in it, as
+     * far back as the person's own repetition makes worthwhile. Pairs were
+     * already counted as they were typed; this needs the final text, after
+     * any fixing. The message itself isn't kept.
      */
     fun learnFinished(text: String) {
-        var a = ""
-        var b = START
+        val before = arrayListOf(START)
         for (m in TEXT_PART.findAll(text)) {
             val part = m.value
             if (!part[0].isLetter()) {
-                a = ""
-                b = START
+                before.clear()
+                before.add(START)
                 continue
             }
             val w = normalize(part)
             if (!isLearnable(w) || !isKnown(w)) {
-                a = ""
-                b = ""
+                before.clear()
                 continue
             }
-            if (a.isNotEmpty() && b.isNotEmpty()) user.learnAfterTwo("$a $b", w)
-            a = b
-            b = w
+            user.learnSequence(before, w)
+            before.add(w)
+            if (before.size > MAX_CONTEXT) before.removeAt(0)
         }
     }
 

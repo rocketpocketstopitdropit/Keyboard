@@ -21,8 +21,12 @@ class UserLanguageModel {
 
     private val unigrams = HashMap<String, Float>()
     private val bigrams = HashMap<String, HashMap<String, Float>>()
-    /** "two words" -> what this person says next, learned from finished messages. */
-    private val trigrams = HashMap<String, HashMap<String, Float>>()
+    /**
+     * Several words in a row -> what this person says next, learned from
+     * finished messages. Runs start at two words and only get longer where
+     * the person repeats themselves; see [learnSequence].
+     */
+    private val sequences = HashMap<String, HashMap<String, Float>>()
     private var unigramTotal = 0f
     private var eventsSinceMaintenance = 0
     private var eventsSinceSave = 0
@@ -67,7 +71,7 @@ class UserLanguageModel {
                     }
                     parts.size == 4 && parts[0] == "T" -> {
                         val c = parts[3].toFloatOrNull() ?: return@forEachLine
-                        trigrams.getOrPut(parts[1]) { HashMap() }[parts[2]] = c
+                        sequences.getOrPut(parts[1]) { HashMap() }[parts[2]] = c
                     }
                 }
             }
@@ -75,7 +79,7 @@ class UserLanguageModel {
             // A damaged file just means starting fresh.
             unigrams.clear()
             bigrams.clear()
-            trigrams.clear()
+            sequences.clear()
         }
         unigramTotal = unigrams.values.sum()
         vocabularyVersion++
@@ -172,12 +176,36 @@ class UserLanguageModel {
 
     private fun inListOrMarker(word: String): Boolean = word == WordPredictor.START || inDictionary(word)
 
-    fun trigramRow(twoWords: String): Map<String, Float>? = trigrams[twoWords]
+    fun sequenceRow(words: String): Map<String, Float>? = sequences[words]
 
-    /** [word] came after [twoWords] in something the person finished writing. */
-    fun learnAfterTwo(twoWords: String, word: String) {
-        val row = trigrams.getOrPut(twoWords) { HashMap() }
-        row[word] = (row[word] ?: 0f) + 1f
+    /**
+     * [word] came after [before] (the sentence so far) in a finished message.
+     *
+     * How far back it remembers is up to what the person actually repeats:
+     * the first time, only the two words before. Each time the same thing
+     * comes round again it reaches about twice as far, up to the whole
+     * sentence, but it stops once a shorter run already settles what's next.
+     */
+    fun learnSequence(before: List<String>, word: String) {
+        if (before.size < 2) return
+        fun key(depth: Int) = before.subList(before.size - depth, before.size).joinToString(" ")
+        var known = 1
+        var settled = false
+        while (known < before.size && !settled) {
+            val row = sequences[key(known + 1)] ?: break
+            val seen = row[word] ?: break
+            known++
+            settled = seen >= SETTLED_AT && seen >= 0.9f * row.values.sum()
+        }
+        val depth = when {
+            known == 1 -> 2
+            settled -> known
+            else -> minOf(before.size, 2 * known + 1)
+        }
+        for (d in 2..depth) {
+            val row = sequences.getOrPut(key(d)) { HashMap() }
+            row[word] = (row[word] ?: 0f) + 1f
+        }
         dataVersion++
         eventsSinceSave++
     }
@@ -302,7 +330,7 @@ class UserLanguageModel {
             }
             if (e.value.isEmpty()) rowIt.remove()
         }
-        val tIt = trigrams.entries.iterator()
+        val tIt = sequences.entries.iterator()
         while (tIt.hasNext()) {
             val e = tIt.next()
             if (!e.key.split(' ').all(keep) || (e.value.keys.removeAll { !keep(it) } && e.value.isEmpty())) {
@@ -321,7 +349,7 @@ class UserLanguageModel {
     fun clear(context: Context) {
         unigrams.clear()
         bigrams.clear()
-        trigrams.clear()
+        sequences.clear()
         unigramTotal = 0f
         vocabularyVersion++
         dataVersion++
@@ -361,11 +389,20 @@ class UserLanguageModel {
             }
             if (row.isEmpty()) rowIt.remove()
         }
-        for (row in trigrams.values) {
+        for (row in sequences.values) {
             for (e in row.entries) e.setValue(e.value * PAIR_DECAY)
             row.entries.removeAll { it.value < MIN_KEEP_PAIR }
         }
-        trigrams.entries.removeAll { it.value.isEmpty() }
+        sequences.entries.removeAll { it.value.isEmpty() }
+        val runs = sequences.values.sumOf { it.size }
+        if (runs > MAX_SEQUENCES) {
+            val all = ArrayList<Float>(runs)
+            for (row in sequences.values) all.addAll(row.values)
+            all.sort()
+            val cutoff = all[runs - MAX_SEQUENCES]
+            for (row in sequences.values) row.entries.removeAll { it.value < cutoff }
+            sequences.entries.removeAll { it.value.isEmpty() }
+        }
         if (unigrams.size > MAX_UNIGRAMS) {
             val cutoff = unigrams.values.sorted()[unigrams.size - MAX_UNIGRAMS]
             unigrams.entries.removeAll { it.value < cutoff && inListOrMarker(it.key) }
@@ -389,7 +426,7 @@ class UserLanguageModel {
         eventsSinceSave = 0
         val sb = StringBuilder()
         for ((w, c) in unigrams) sb.append("U\t").append(w).append('\t').append(c).append('\n')
-        for ((p, row) in trigrams) {
+        for ((p, row) in sequences) {
             for ((w, c) in row) sb.append("T\t").append(p).append('\t').append(w).append('\t').append(c).append('\n')
         }
         for ((p, row) in bigrams) {
@@ -427,6 +464,9 @@ class UserLanguageModel {
         private const val MIN_KEEP_PAIR = 0.25f
         private const val MAX_UNIGRAMS = 4000
         private const val MAX_BIGRAMS = 20000
+        private const val MAX_SEQUENCES = 30000
+        /** Said this often after the same words: no need to look further back. */
+        private const val SETTLED_AT = 6f
         private val writer = Executors.newSingleThreadExecutor()
     }
 }
